@@ -3458,13 +3458,14 @@ void Engine::fill_expert_cache() {
 #if !defined(STRATA_GPU_METAL)
     // SHALE_T4_P2 步骤2.2(1):Tile-Local SoA 只在「整层驻留」的层上开(换入/扩容/补槽路径都会就地重打包),
     // 而半驻留时按热度散取专家,没有一层是整的,SoA 全模型被关,驻留的热专家也走慢版 i8m_kernel。
-    // 这里改为:最热的若干层整层放进 arena(最多占 STRATA_T4_SOA_LAYERS 比例,默认 0.75),余量照旧按热度
-    // 放其它层的热专家。层的优先级 = 它已被选中专家的价值和。=0 回到旧取法。
+    // 这里改为:最热的若干层整层放进 arena(最多占 STRATA_T4_SOA_LAYERS 比例),余量照旧按热度
+    // 放其它层的热专家。层的优先级 = 它已被选中专家的价值和。默认 0(= 旧取法);实测 IQ3_XXS 读入
+    // +2~8% 而解码 -5.6%,UD-IQ4_XS 的 down(Q4_K)也会被开成 SoA 而变慢,故只作可选开关。
     int t4_soa_whole_layers = 0;
     {
         static const double frac = [] {
             const char* v = std::getenv("STRATA_T4_SOA_LAYERS");
-            const double f = v != nullptr && v[0] != '\0' ? std::atof(v) : 0.75;
+            const double f = v != nullptr && v[0] != '\0' ? std::atof(v) : 0.0;   // 默认关:旧的取法
             return f < 0.0 ? 0.0 : (f > 1.0 ? 1.0 : f);
         }();
         const bool soa_possible =
@@ -10492,7 +10493,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         // (swiglu_clamp_i8_rows_f16)只吃这 rc 行;staging 轮次写 gu_ + r0*ff2(r0 >= rc)走 f32 尾声,互不相扰。
         static const bool gu_f16_any_round = [] {   // STRATA_T4_GU_F16_ROUND=0: 退回旧的 n_round == 0 限制
             const char* v = std::getenv("STRATA_T4_GU_F16_ROUND");
-            return !(v != nullptr && v[0] == '0');
+            return v != nullptr && v[0] == '1';   // 默认关(= 旧的 n_round == 0 限制)
         }();
         const bool gu_f16 = (m14 & 2) && n_cpu == 0 && (gu_f16_any_round || n_round == 0) && !guard && !opt_.dump &&
                             fused && !L.mixed() && rc > 0 && k128_moe_ok(gt, gu_soa_mode, n_embd_);
