@@ -80,6 +80,7 @@ struct Options {
                                   ///< attention caches trade pieces of it and nothing is given back to the card; the
                                   ///< reserve above is then the margin left outside it (needs VMM)
     std::string profile;          ///< expert use counts; orders the expert cache, and save_profile() adds to it
+    bool profile_read_only = false;  ///< --expert-profile-read-only: read, never written back (which experts a run caches then depends on the file alone)
     bool gpu_experts = true;
     bool dump = false;            ///< print a checksum of every stage, for comparing against llama.cpp
     // A prompt batch.  More tokens a call and a larger staging buffer read a prompt faster, and both take VRAM

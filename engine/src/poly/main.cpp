@@ -2494,6 +2494,7 @@ void usage() {
                  "                         takes the rest (default: none)\n"
                  "  --expert-gpu-reserve-mib N  VRAM that device keeps free beside them (default 512)\n"
                  "  --expert-profile FILE  expert use counts: read to choose the cached experts, written back on\n"
+                 "  --expert-profile-read-only  read --expert-profile, never write it back\n"
                  "                         exit and by --serve after an answer, every 10 s at most\n"
                  "  --no-gpu-experts       keep every routed expert on the CPU\n"
                  "  --any-node             on a PC with several NUMA nodes, let the CPU threads run on any of them\n"
@@ -2731,6 +2732,7 @@ int main(int argc, char** argv) {
         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
         else if (a == "--vram-pool") o.vram_pool = true;
         else if (a == "--expert-profile") o.profile = val();
+        else if (a == "--expert-profile-read-only") o.profile_read_only = true;
         else if (a == "--pinned-session") pinned = val();
         else if (a == "--pin-dir") pin_dir = val();
         else if (a == "--pin-cache-mib") cache.o.pin_mib = std::atoll(val());

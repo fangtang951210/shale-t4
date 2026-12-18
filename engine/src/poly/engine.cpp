@@ -5821,7 +5821,7 @@ void Engine::alloc() {
 }
 
 void Engine::save_profile() const {
-    if (opt_.profile.empty()) return;
+    if (opt_.profile.empty() || opt_.profile_read_only) return;
     const std::string tmp = opt_.profile + ".tmp";
     // every card's engine counts its own layers' experts, and the last one's profile has the draft block's too
     const Engine* last = this;
