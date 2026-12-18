@@ -133,6 +133,8 @@ Qwen4::~Qwen4() {
     if (h_mtp_lse_) { cudaFreeHost(h_mtp_lse_); h_mtp_lse_ = nullptr; d_mtp_lse_ = nullptr; }
     basinkv_.reset();
     if (ple_stream_) cudaStreamSynchronize(cs(ple_stream_));
+    if (ple_trace_calls_ > 0)
+        std::fprintf(stderr, "ple_trace_total calls=%lld ms=%.1f\n", (long long) ple_trace_calls_, ple_trace_ms_);
     if (ev_ple_) cudaEventDestroy((cudaEvent_t) ev_ple_);
     if (ev_ple_used_) cudaEventDestroy((cudaEvent_t) ev_ple_used_);
     if (ple_stream_) cudaStreamDestroy(cs(ple_stream_));
@@ -1995,10 +1997,18 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
 
 void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal) {
     if (!has_ple_ || !runs(ple_layer_) || n <= 0) return;
+    // SHALE_T4_P1: 分段计时,实证缺页停顿的位置(STRATA_T4_TRACE=1 打印)
+    static const bool ple_trace = [] {
+        const char* v = std::getenv("STRATA_T4_TRACE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    const Clock::time_point ple_t0 = Clock::now();
+    double ple_sync_ms = 0;
     if (xh_f16_x_ == ple_emb_) clear_xh_f16();
     if (ple_inflight_) {
         ck(cudaEventSynchronize((cudaEvent_t) ev_ple_), "ple sync");
         ple_inflight_ = false;
+        ple_sync_ms = ms_since(ple_t0);
     }
 
     auto hash_token = [&](int t, int32_t tok0, auto&& get_prev) {
@@ -2021,6 +2031,8 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
             }
         }
     };
+
+    const Clock::time_point ple_t1 = Clock::now();
 
     if (rows_of_) {
         std::vector<int32_t> cur((size_t) n);
@@ -2076,8 +2088,20 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
             type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
         }
     };
+    const Clock::time_point ple_t2 = Clock::now();
     if (n >= 4 && workers_) workers_->run(n, dequant_tok);
     else for (int t = 0; t < n; ++t) dequant_tok(t);
+    const Clock::time_point ple_t3 = Clock::now();
+    if (ple_trace) {
+        ple_trace_calls_ += 1;
+        const double hash_ms = std::chrono::duration<double, std::milli>(ple_t1 - ple_t0).count();
+        const double dq_ms = std::chrono::duration<double, std::milli>(ple_t3 - ple_t2).count();
+        const double total_ms = ms_since(ple_t0);
+        ple_trace_ms_ += total_ms;
+        std::fprintf(stderr,
+                     "ple_trace rows=%d sync=%.3f hash=%.3f dequant=%.3f enq+rest=%.3f total=%.3f\n", n, ple_sync_ms,
+                     hash_ms, dq_ms, total_ms - ple_sync_ms - hash_ms - dq_ms, total_ms);
+    }
 
     if (direct_dst) {
         ple_inflight_ = false;

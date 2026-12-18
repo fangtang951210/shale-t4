@@ -6609,7 +6609,12 @@ void Engine::embed_rows_1stream_f16(const int32_t* tokens, int64_t pos, int n, u
 }
 
 void Engine::dbg(const char* name, int il, const float* dev, int n) {
-    if (!opt_.dump) return;
+    // SHALE_T4_P1: STRATA_T4_TRACE=1 分层校验和(格式同 --dump),用于跑间差分定位非确定层
+    static const bool trace_on = [] {
+        const char* v = std::getenv("STRATA_T4_TRACE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (!opt_.dump && !trace_on) return;
     std::vector<float> h((size_t) n);
     ck(cudaStreamSynchronize(cs(st_)), "dump");
     ck(cudaMemcpy(h.data(), dev, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost), "dump");

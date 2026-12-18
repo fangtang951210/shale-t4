@@ -352,6 +352,9 @@ private:
     bool ple_inflight_ = false;
     bool ple_wait_needed_ = false;
     bool ple_used_pending_ = false;
+    // SHALE_T4_P1: prepare_ple 计时累计(STRATA_T4_TRACE=1 时析构打印)
+    int64_t ple_trace_calls_ = 0;
+    double ple_trace_ms_ = 0.0;
     bool gr_deferred_write_ = false;
     bool gr_deferred_moe_persistent_ = false;
     bool gr_deferred_moe_det_ = false;
