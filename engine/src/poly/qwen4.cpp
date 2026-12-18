@@ -133,6 +133,11 @@ Qwen4::~Qwen4() {
     if (h_mtp_lse_) { cudaFreeHost(h_mtp_lse_); h_mtp_lse_ = nullptr; d_mtp_lse_ = nullptr; }
     basinkv_.reset();
     if (ple_stream_) cudaStreamSynchronize(cs(ple_stream_));
+    if (ple_bg_.exchange(false)) ple_aside_.finish();   // SHALE_T4_P1 FAST_PLE: 别留下没落定的后台任务
+    if (ple_fd_ >= 0) {
+        ::close(ple_fd_);
+        ple_fd_ = -1;
+    }
     if (ple_trace_calls_ > 0)
         std::fprintf(stderr, "ple_trace_total calls=%lld ms=%.1f\n", (long long) ple_trace_calls_, ple_trace_ms_);
     if (ev_ple_) cudaEventDestroy((cudaEvent_t) ev_ple_);
@@ -1230,6 +1235,35 @@ void Qwen4::alloc_caches() {
         cudaEvent_t puev = nullptr;
         ck(cudaEventCreateWithFlags(&puev, cudaEventDisableTiming), "ev_ple_used");
         ev_ple_used_ = puev;
+        // SHALE_T4_P1 FAST_PLE: 默认开(STRATA_T4_FAST_PLE=0 回退旧 mmap 缺页路径)。
+        // mmap 区 MADV_RANDOM 禁预读;engram 文件另开只读 fd + POSIX_FADV_RANDOM;pread 池并发由 STRATA_T4_PLE_THREADS(默认 16,1..32)。
+        fast_ple_ = [] {
+            const char* v = std::getenv("STRATA_T4_FAST_PLE");
+            return !(v != nullptr && v[0] != '\0' && v[0] == '0');
+        }();
+        ple_pread_threads_ = [] {
+            const char* v = std::getenv("STRATA_T4_PLE_THREADS");
+            const int t = v != nullptr && v[0] != '\0' ? std::atoi(v) : 16;
+            return t < 1 ? 1 : (t > 32 ? 32 : t);
+        }();
+        if (fast_ple_ && ple_table_) {
+            const size_t total = (size_t) ple_table_rows_ * ple_row_bytes_;
+            (void) madvise((void*) ((uintptr_t) ple_table_ & ~uintptr_t(4095)), total, MADV_RANDOM);
+            const auto at = gg_->place(ple_table_);
+            if (at.first >= 0) {
+                ple_fd_ = ::open(gg_->paths()[(size_t) at.first].c_str(), O_RDONLY | O_CLOEXEC);
+                if (ple_fd_ >= 0) {
+                    ple_file_base_ = at.second;
+                    (void) posix_fadvise(ple_fd_, 0, 0, POSIX_FADV_RANDOM);
+                    std::fprintf(stderr, "strata-poly: Qwen4 FAST_PLE on (madvise RANDOM, fd + FADV_RANDOM, %d pread threads)\n",
+                                 ple_pread_threads_);
+                }
+            }
+            if (ple_fd_ < 0) {
+                fast_ple_ = false;
+                std::fprintf(stderr, "strata-poly: Qwen4 FAST_PLE unavailable (no file fd), falling back to mmap path\n");
+            }
+        }
         start_ple_warmer();
     }
 
@@ -1995,6 +2029,92 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
 
 // ---- PLE N-gram Engram (blk.1) ----
 
+// SHALE_T4_P1: 单序列(无 rows_of_)的 hash + ring 写,抽出以便 FAST_PLE 后台执行。
+// 与旧 prepare_ple 的 else 分支逐位一致。
+void Qwen4::ple_hash_noring(const int32_t* tokens, int n, int64_t pos, int bound) {
+    auto hash_token = [&](int t, int32_t tok0, auto&& get_prev) {
+        int64_t ctx[8];
+        ctx[0] = (int64_t) tok0;
+        bool cut = false;
+        for (int s = 1; s < ple_ngram_; ++s) {
+            const int32_t pt = cut ? -1 : get_prev(s);
+            cut = cut || pt < 0 || pt == ple_eos_;
+            ctx[s] = cut ? (int64_t) ple_eos_ : (int64_t) pt;
+        }
+        int64_t* dst = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
+        for (int ng = 2; ng <= ple_ngram_; ++ng) {
+            uint64_t mixed = (uint64_t) ctx[0] * ple_mult_[0];
+            for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * ple_mult_[(size_t) j];
+            const int base = (ng - 2) * ple_per_gram_;
+            for (int g = 0; g < ple_per_gram_; ++g) {
+                const int h = base + g;
+                dst[h] = (int64_t) (mixed % ple_vocab_sizes_[(size_t) h] + ple_offsets_[(size_t) h]);
+            }
+        }
+    };
+    std::vector<int32_t> cur((size_t) n);
+    for (int t = 0; t < n; ++t) cur[(size_t) t] = image_at(pos + t) ? ple_img_ : tokens[t];
+    auto& rg = ple_ring_[(size_t) bound];
+    for (int t = 0; t < n; ++t) {
+        const int64_t p = pos + t;
+        hash_token(t, cur[(size_t) t], [&](int s) -> int32_t {
+            const int64_t pp = p - s;
+            if (pp < 0) return -1;
+            if (pp >= pos) return cur[(size_t) (pp - pos)];
+            return rg[(size_t) (pp & (kPleRing - 1))];
+        });
+    }
+    const int first_save = std::max(0, n - kPleRing);
+    for (int t = first_save; t < n; ++t) rg[(size_t) ((pos + t) & (kPleRing - 1))] = cur[(size_t) t];
+}
+
+// SHALE_T4_P1 FAST_PLE: 收集 (t,h)->文件偏移,排序去重,多线程 pread 池直读 engram 文件后反量化。
+// 读到的字节与 mmap 路径相同,type_to_floats 相同 -> h_ple_emb_ 逐位一致(0 ULP)。
+void Qwen4::ple_dequant_fast(float* dst, int n) {
+    const size_t nh = (size_t) ple_n_heads_;
+    ple_ro_.clear();
+    ple_ro_.reserve((size_t) n * nh);
+    const int64_t* idx = ple_idx_.data();
+    for (int t = 0; t < n; ++t)
+        for (size_t h = 0; h < nh; ++h)
+            ple_ro_.emplace_back((uint64_t) idx[(size_t) t * nh + h], (uint32_t) ((size_t) t * nh + h));
+    std::sort(ple_ro_.begin(), ple_ro_.end(),
+              [](const std::pair<uint64_t, uint32_t>& a, const std::pair<uint64_t, uint32_t>& b) {
+                  return a.first < b.first;
+              });
+    const size_t total = ple_ro_.size();
+    const size_t row_bytes = ple_row_bytes_;
+    const uint64_t base = ple_file_base_;
+    const int nt = std::max(1, std::min(ple_pread_threads_, (int) total));
+    auto worker = [&](int w) {
+        size_t lo = total * (size_t) w / (size_t) nt, hi = total * (size_t) (w + 1) / (size_t) nt;
+        // 切片起点若与前一元素同偏移,让给前一片,保证同一行只读一次(切片边界处去重)
+        while (w > 0 && lo > 0 && lo < hi && ple_ro_[(size_t) lo].first == ple_ro_[(size_t) lo - 1].first) ++lo;
+        thread_local std::vector<uint8_t> buf;
+        buf.resize(row_bytes + 64);
+        uint64_t prev_off = ~0ull;
+        bool have_prev = false;
+        for (size_t i = lo; i < hi; ++i) {
+            const uint64_t off = ple_ro_[i].first;
+            if (!have_prev || off != prev_off) {
+                const off_t at = (off_t) (base + off * (uint64_t) row_bytes);
+                size_t got = 0;
+                while (got < row_bytes) {
+                    const ssize_t r = ::pread(ple_fd_, buf.data() + got, row_bytes - got, at + (off_t) got);
+                    if (r <= 0) throw std::runtime_error("FAST_PLE: pread of the engram table failed");
+                    got += (size_t) r;
+                }
+                prev_off = off;
+                have_prev = true;
+            }
+            type_to_floats(ple_type_, buf.data(), dst + (size_t) ple_ro_[i].second * (size_t) ple_head_dim_,
+                           ple_head_dim_);
+        }
+    };
+    if (nt > 1 && workers_) workers_->run(nt, worker);
+    else worker(0);
+}
+
 void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal) {
     if (!has_ple_ || !runs(ple_layer_) || n <= 0) return;
     // SHALE_T4_P1: 分段计时,实证缺页停顿的位置(STRATA_T4_TRACE=1 打印)
@@ -2002,9 +2122,20 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         const char* v = std::getenv("STRATA_T4_TRACE");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
+    // SHALE_T4_P1: h_ple_emb_ 的 64 位 FNV 位级校验和(FAST=0/1 对比用,0 ULP 验收);static 使其可被后台 lambda 直用
+    static auto ple_hash_bits = [](const float* p, size_t cnt) {
+        uint64_t h = 1469598103934665603ull;
+        const uint8_t* b = (const uint8_t*) p;
+        for (size_t i = 0; i < cnt * sizeof(float); ++i) {
+            h ^= b[i];
+            h *= 1099511628211ull;
+        }
+        return h;
+    };
     const Clock::time_point ple_t0 = Clock::now();
     double ple_sync_ms = 0;
     if (xh_f16_x_ == ple_emb_) clear_xh_f16();
+    if (ple_bg_.exchange(false)) ple_aside_.finish();   // FAST_PLE: 上一次后台必须先落定
     if (ple_inflight_) {
         ck(cudaEventSynchronize((cudaEvent_t) ev_ple_), "ple sync");
         ple_inflight_ = false;
@@ -2034,6 +2165,56 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
 
     const Clock::time_point ple_t1 = Clock::now();
 
+#if defined(STRATA_GPU_METAL)
+    // On unified memory, begin_step() runs immediately after cudaStreamSynchronize(st_), so small
+    // PLE embeddings can be written directly into ple_emb_'s shared host view with zero copy2/event sync.
+    float* direct_dst = (direct_metal && n < kStageRows && !async_stream)
+                            ? static_cast<float*>(gpu::host_view(ple_emb_))
+                            : nullptr;
+#else
+    (void) direct_metal;
+    float* direct_dst = nullptr;
+#endif
+    // SHALE_T4_P1 FAST_PLE 后台路径:begin_step 里把 hash+反量化+H2D 交给后台线程,
+    // 主线程立刻返回去发 Layer 0 的内核,Layer 1 的 ple() 进场前才 finish() 等它。
+    const bool fast_bg = fast_ple_ && async_stream && ple_stream_ != nullptr && direct_dst == nullptr &&
+                         !rows_of_ && n >= kStageRows;
+    if (fast_bg) {
+        if (ple_used_pending_ && ev_ple_used_) {
+            ck(cudaStreamWaitEvent(cs(ple_stream_), (cudaEvent_t) ev_ple_used_, 0), "wait ple_used");
+            ple_used_pending_ = false;
+        }
+        ple_bg_.store(true, std::memory_order_release);
+        const int64_t pos0 = pos_;
+        const int bound0 = bound_;
+        float* dst = h_ple_emb_;
+        const size_t bytes = (size_t) n * (size_t) ple_dim_ * sizeof(float);
+        const Clock::time_point bg_t0 = Clock::now();
+        ple_aside_.start([this, tokens, n, pos0, bound0, dst, bytes, bg_t0] {
+            ple_hash_noring(tokens, n, pos0, bound0);
+            const Clock::time_point hash_done = Clock::now();
+            ple_dequant_fast(dst, n);
+            const Clock::time_point dq_done = Clock::now();
+            ck(cudaMemcpyAsync(ple_emb_, dst, bytes, cudaMemcpyHostToDevice, cs(ple_stream_)), "ple h2d");
+            ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(ple_stream_)), "ev_ple");
+            ple_inflight_ = true;
+            ple_wait_needed_ = true;
+            if (ple_trace) {
+                ple_trace_calls_ += 1;
+                const double total_ms = ms_since(bg_t0);
+                ple_trace_ms_ += total_ms;
+                std::fprintf(stderr,
+                             "ple_trace rows=%d mode=bg emb=%016llx sync=0 hash=%.3f dequant=%.3f enq=%.3f total=%.3f\n",
+                             n, (unsigned long long) ple_hash_bits(dst, (size_t) n * (size_t) ple_dim_),
+                             std::chrono::duration<double, std::milli>(hash_done - bg_t0).count(),
+                             std::chrono::duration<double, std::milli>(dq_done - hash_done).count(), ms_since(dq_done),
+                             total_ms);
+            }
+        });
+        (void) ple_t1;
+        return;
+    }
+
     if (rows_of_) {
         std::vector<int32_t> cur((size_t) n);
         for (int r = 0; r < n; ++r) cur[(size_t) r] = tokens[r];
@@ -2053,32 +2234,9 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
             ple_ring_[(size_t) seq][(size_t) (p & (kPleRing - 1))] = cur[(size_t) r];
         }
     } else {
-        std::vector<int32_t> cur((size_t) n);
-        for (int t = 0; t < n; ++t) cur[(size_t) t] = image_at(pos_ + t) ? ple_img_ : tokens[t];
-        auto& rg = ple_ring_[(size_t) bound_];
-        for (int t = 0; t < n; ++t) {
-            const int64_t p = pos_ + t;
-            hash_token(t, cur[(size_t) t], [&](int s) -> int32_t {
-                const int64_t pp = p - s;
-                if (pp < 0) return -1;
-                if (pp >= pos_) return cur[(size_t) (pp - pos_)];
-                return rg[(size_t) (pp & (kPleRing - 1))];
-            });
-        }
-        const int first_save = std::max(0, n - kPleRing);
-        for (int t = first_save; t < n; ++t) rg[(size_t) ((pos_ + t) & (kPleRing - 1))] = cur[(size_t) t];
+        ple_hash_noring(tokens, n, pos_, bound_);
     }
 
-#if defined(STRATA_GPU_METAL)
-    // On unified memory, begin_step() runs immediately after cudaStreamSynchronize(st_), so small
-    // PLE embeddings can be written directly into ple_emb_'s shared host view with zero copy2/event sync.
-    float* direct_dst = (direct_metal && n < kStageRows && !async_stream)
-                            ? static_cast<float*>(gpu::host_view(ple_emb_))
-                            : nullptr;
-#else
-    (void) direct_metal;
-    float* direct_dst = nullptr;
-#endif
     float* emb_dst = direct_dst ? direct_dst : h_ple_emb_;
     auto dequant_tok = [&](int t) {
         const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
@@ -2089,7 +2247,8 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         }
     };
     const Clock::time_point ple_t2 = Clock::now();
-    if (n >= 4 && workers_) workers_->run(n, dequant_tok);
+    if (fast_ple_ && n >= 4 && workers_) ple_dequant_fast(emb_dst, n);
+    else if (n >= 4 && workers_) workers_->run(n, dequant_tok);
     else for (int t = 0; t < n; ++t) dequant_tok(t);
     const Clock::time_point ple_t3 = Clock::now();
     if (ple_trace) {
@@ -2099,7 +2258,8 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         const double total_ms = ms_since(ple_t0);
         ple_trace_ms_ += total_ms;
         std::fprintf(stderr,
-                     "ple_trace rows=%d sync=%.3f hash=%.3f dequant=%.3f enq+rest=%.3f total=%.3f\n", n, ple_sync_ms,
+                     "ple_trace rows=%d mode=fg emb=%016llx sync=%.3f hash=%.3f dequant=%.3f enq+rest=%.3f total=%.3f\n",
+                     n, (unsigned long long) ple_hash_bits(emb_dst, (size_t) n * (size_t) ple_dim_), ple_sync_ms,
                      hash_ms, dq_ms, total_ms - ple_sync_ms - hash_ms - dq_ms, total_ms);
     }
 
@@ -2137,6 +2297,8 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
 void Qwen4::ple(Block& B, int n) {
     if (!recording_) {
         if (ple_prepared_rows_ >= n) {
+            // SHALE_T4_P1 FAST_PLE: begin_step 的后台(hash+反量化+H2D)在此落定(出错则重抛),再等 H2D 事件
+            if (ple_bg_.exchange(false, std::memory_order_acq_rel)) ple_aside_.finish();
             if (ple_wait_needed_) {
                 ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ple_, 0), "wait ple");
                 ple_wait_needed_ = false;
@@ -2214,6 +2376,8 @@ void Qwen4::start_ple_warmer() {
 #endif
     // Only warm when the host comfortably holds the entire PLE table plus >= 4 GiB headroom.
     if (avail <= total + (size_t(4) << 30)) return;
+    // SHALE_T4_P1: 表超过可用物理内存 65% 时禁用全表 MADV_WILLNEED 冲刷(挤掉别人的页缓存)
+    if (avail > 0 && total > avail / 100 * 65) return;
     ple_warm_stop_.store(false, std::memory_order_relaxed);
     const uint8_t* base = ple_table_;
     ple_warmer_ = std::thread([this, base, total] {

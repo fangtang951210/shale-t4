@@ -264,6 +264,9 @@ private:
                    bool skip_mixed_f32 = false);
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
+    // SHALE_T4_P1 FAST_PLE: 单序列 hash+ring(可后台),以及 pread 池反量化(位级等价,无 mmap 缺页放大)
+    void ple_hash_noring(const int32_t* tokens, int n, int64_t pos, int bound);
+    void ple_dequant_fast(float* dst, int n);
     void ple(Block& B, int n);
     void gdn(Block& B, int n);
     void attn(Block& B, int il, int64_t pos, int n);
@@ -355,6 +358,15 @@ private:
     // SHALE_T4_P1: prepare_ple 计时累计(STRATA_T4_TRACE=1 时析构打印)
     int64_t ple_trace_calls_ = 0;
     double ple_trace_ms_ = 0.0;
+    // SHALE_T4_P1 FAST_PLE(STRATA_T4_FAST_PLE,默认开;=0 回退旧 mmap 缺页路径):
+    bool fast_ple_ = false;                  ///< 高速路径:pread 池 + MADV_RANDOM,禁止读放大
+    int ple_fd_ = -1;                        ///< engram 文件的专用只读 fd(FADV_RANDOM)
+    uint64_t ple_file_base_ = 0;             ///< ple_table_[0] 在文件内的字节偏移
+    int ple_pread_threads_ = 16;             ///< pread 并发(STRATA_T4_PLE_THREADS,1..32)
+    std::vector<std::pair<uint64_t, uint32_t>> ple_ro_;   ///< (文件偏移, 行内下标),按偏移排序去重
+    Aside ple_aside_;                        ///< begin_step 后台:hash+反量化+H2D,Layer 0 与之重叠
+    std::atomic<bool> ple_bg_{false};        ///< 后台任务在飞;ple()/下次 prepare_ple 进场先 finish()
+
     bool gr_deferred_write_ = false;
     bool gr_deferred_moe_persistent_ = false;
     bool gr_deferred_moe_det_ = false;

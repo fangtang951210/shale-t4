@@ -6609,12 +6609,32 @@ void Engine::embed_rows_1stream_f16(const int32_t* tokens, int64_t pos, int n, u
 }
 
 void Engine::dbg(const char* name, int il, const float* dev, int n) {
-    // SHALE_T4_P1: STRATA_T4_TRACE=1 分层校验和(格式同 --dump),用于跑间差分定位非确定层
+    // SHALE_T4_P1: STRATA_T4_TRACE=1 分层校验和(格式同 --dump),用于跑间差分定位非确定层;
+    // STRATA_T4_TRACE_ONLY=ple,ffn 只在名单内的站点同步(时序竞态定位)
     static const bool trace_on = [] {
         const char* v = std::getenv("STRATA_T4_TRACE");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
+    static const std::string trace_only = [] {
+        const char* v = std::getenv("STRATA_T4_TRACE_ONLY");
+        return v != nullptr ? std::string(v) : std::string();
+    }();
     if (!opt_.dump && !trace_on) return;
+    if (!opt_.dump && !trace_only.empty()) {
+        bool hit = false;
+        for (size_t i = 0; i + 1 <= trace_only.size(); ) {
+            size_t j = trace_only.find(',', i);
+            if (j == std::string::npos) j = trace_only.size();
+            if (trace_only.compare(i, j - i, name) == 0) { hit = true; break; }
+            i = j + 1;
+        }
+        if (!hit) return;
+    }
+    if (!opt_.dump) {   // SHALE_T4_P1: 图捕获期间同步非法,直接跳过(重放也不会经过这里)
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        cudaStreamGetCaptureInfo(cs(st_), &cap, nullptr);
+        if (cap != cudaStreamCaptureStatusNone) return;
+    }
     std::vector<float> h((size_t) n);
     ck(cudaStreamSynchronize(cs(st_)), "dump");
     ck(cudaMemcpy(h.data(), dev, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost), "dump");
