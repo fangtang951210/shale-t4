@@ -11572,10 +11572,19 @@ void Engine::run(const int32_t* tokens, int n) {
             if (p.active) try { e.defer_finish(p); } catch (...) {}
         }
     } defer_guard{*this, pending};
+    // SHALE_T4_P1: STRATA_T4_DETERMINISTIC=1 确定性模式:prefill 每层落定再进下一层。
+    // 根除跑间时序竞态的扰动(逐层校验和实测 3 趟逐位一致),prefill 代价为流水线气泡,2K 约 +1%。
+    static const bool det_mode = [] {
+        const char* v = std::getenv("STRATA_T4_DETERMINISTIC");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
     for (int il = lo_; il < hi_; il = next_layer(il)) {
         Layer& L = layers_[(size_t) il];
         up(il, n, (size_t) n - 1);
-        if (!L.moe) continue;
+        if (!L.moe) {
+            if (det_mode && n >= kStageRows) ck(cudaStreamSynchronize(cs(st_)), "deterministic");
+            continue;
+        }
         if (batched(L, n)) {
             if (pending.active) {
                 defer_finish(pending);
@@ -11606,6 +11615,7 @@ void Engine::run(const int32_t* tokens, int n) {
             }
         }
         tail(il, n, (size_t) n - 1);
+        if (det_mode && n >= kStageRows) ck(cudaStreamSynchronize(cs(st_)), "deterministic");
     }
     if (pending.active) {
         defer_finish(pending);
