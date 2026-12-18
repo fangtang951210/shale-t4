@@ -1,3 +1,7 @@
+> **Archived upstream document.** This is a Simplified Chinese README inherited from the upstream project (PolyStrata-era content, no longer maintained upstream), **not** how to use this repository. For Tesla T4 / T4G 16 GB see the [shale-t4 README](../../README.md) or [README_ZH.md](../../README_ZH.md). Kept verbatim for credit and reference; relative links inside are resolved from the repository root.
+
+> **Archived upstream document.** This is the original README of the upstream project (dual RTX 2080 Ti 22GB content), **not** how to use this repository. For Tesla T4 / T4G 16 GB see the [shale-t4 README](../../README_ZH.md). Kept verbatim for credit and reference; relative links inside are resolved from the repository root.
+
 <h1 align="center">PolyStrata</h1>
 
 [English](README.md) · **简体中文** · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md)

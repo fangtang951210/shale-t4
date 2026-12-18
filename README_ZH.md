@@ -1,193 +1,289 @@
-# Shale（页岩引擎 · v0.8）
+# shale-t4 — 单张 NVIDIA Tesla T4 / T4G 16GB（`sm_75`、70W）跑 Qwen4-35B-A3B 的 Shale v0.8
 
-**专为老旧与高性价比 NVIDIA GPU 打造的极限大模型推理引擎，将 NVIDIA Turing (`sm_75`) 架构硅片算力压榨至寄存器与 SASS 指令级，现已全面支持双卡 NVLink 张量并行（`--tp 2`）与真 1M 全显存 `Q4_K_M` 推理。**
+**[English (README.md)](README.md) · [中文]** · 分支 `t4-prefill-opt`
 
-> **上游致谢与开源协议**：**Shale** 基于 **[PolyStrata](https://github.com/simplexai-labs/PolyStrata)**（VecSzn 及 PolyStrata 贡献者）与 **[Strata](https://github.com/Niko1221/Strata)**（Niko1221 及 Strata 贡献者）深度分叉构建，完整保留上游全部 Git 提交历史与原始 MIT [`LICENSE`](./LICENSE)。
+在**一张 NVIDIA Tesla T4 / T4G（16GB GDDR6、70W、40 SM、Turing `sm_75`）**上运行 **Qwen4-35B-A3B**（MoE，40 层，10,240 个路由专家）：
+读入（prefill）**1,744 – 1,938 tok/s**，出字（decode）**54 – 118 tok/s**，到 32K 上下文不掉速。自带原生 Web UI 与 OpenAI 兼容 API。
 
-[English README (`README.md`)](./README.md) · [硬件配置预设 (`presets/`)](./presets/README.md) · [80K 双语平衡草稿词表脚本 (`tools/build_draft_vocab.py`)](./tools/build_draft_vocab.py) · [可复现质量审计与性能剖析 (`benchmarks/shale_v02/`)](./benchmarks/shale_v02/README.md) · [TU102 `IMMA.8832.S4` 硅片原型 (`experiments/turing_int4_tc/`)](./experiments/turing_int4_tc/README.md)
-
----
-
-## 核心战绩 — 双卡魔改 RTX 2080 Ti 22GB NVLink TP=2 (`sm_75`, 默频 250W) · `Qwen4-35B-A3B` (`Q4_K_M`)
-
-- **实测平台**：**2× 魔改 NVIDIA RTX 2080 Ti 22GB**（总显存 `44 GiB`，`TU102` Turing `sm_75`，**NVLink NV2 直连 P2P**，**全程默频、默功耗墙 250W，0 超频**）。
-- **测试模型与显存占用**：`Qwen4-35B-A3B` **`v4-Standard-Mixed-Q4_K_M`** + 外置 39G BF16 PLE + **`DFlash2-Q4 (W=8)`** 或 **`MTP-1207 (W=16)`** + `80,512` 双语平衡草稿词表；**`10,240 / 10,240` 全路由专家 100% 双卡显存常驻**（`7.8 GiB/卡`），**真 `1M`（`1,048,576`）全显存 `q8_0` KV 缓存**（`19.4–20.4 GiB/卡`，`58–61°C`，`0` CPU 换页），并支持同驻 CUDA `sm_75` **GPU 视觉塔 `strata-vision --gpu`**（`819 MiB` 显存，`0.4 s` 加载）。
-
-| 实测场景（`Shale v0.8`，双卡 RTX 2080 Ti 22GB NVLink TP=2，默频 250W） | 模式 / 口径 | 实测吞吐与结果 |
-| :--- | :---: | :--- |
-| **16K 冷启动预填充破万** | `IQ3_XXS Bare` / `Q4_K_M Bare` | **`10,007.3 tok/s`**（`IQ3`）· **`9,800.8 tok/s`**（`Q4_K_M`） |
-| **代码续写极限峰值（`CODE16K_T0`）** | `Q4_K_M` + `MTP W=16`，`T=0` | **`929.9–973.4 tok/s`**（与 `--tp 1` **`100%` 逐比特一致** `SHA16=a048525e58ee3635`） |
-| **13 项真实综合任务（`df2_full13`）** | `Q4_K_M` + `DFlash2-Q4 (W=8)` | 均值 **`443.7 tok/s`**（聚合 `378.2`）· 6 项主力均值 **`467.7 tok/s`**（`CF128 420.1`，`ZH 336.8`） |
-| **20 题全维度 IQ 质量基准（`IQ20`）** | `MTP W=16` / `DFlash2-Q4` | **`19 / 20 PASS`**（`MTP W=16`，`0` 异常）· **`18 / 20 PASS`**（`DFlash2-Q4`，聚合 `434.8`） |
-| **真 `1M` 全显存长文（`1,048,192` tok）** | `DFlash2-Q4 (W=8)` · `Phase 6F` | 冷预填充 **`6,156.3 tok/s`**（`170.26 s`）· 解码 **`268.8 tok/s`**（`20.0/19.4 GiB`，`58–61°C`） |
-| **真 `1M` 全显存长文（`1,048,192` tok）** | `MTP (W=16)` · `Phase 6F` | 冷预填充 **`6,058.0 tok/s`**（`173.03 s`）· 解码 **`226.1 tok/s`**（`20.4/20.3 GiB`，`58–61°C`） |
-| **1M 全显存 + GPU 视觉同驻** | `strata-vision --gpu`（`mmproj Q8_0`） | `0.4 s` GPU 加载（`819 MiB`），双卡总占 **`20.7 / 19.0 GiB`**（`38–40°C`） |
-| **单卡 `--tp 1` 零回退与全核零溢出** | `cuobjdump` / `CODE16K_T0` | 全新/修改核 **`0` spill**，单卡 **`0%` 回退**，确定性逐比特一致 |
-
-### 双卡 `16K → 1M` 全显存阶梯曲线（`Shale v0.8`，`Q4_K_M`，预热后 0 复用真冷 PF）
-
-| 上下文规模（全显存 `q8_0`） | `DFlash2-Q4 (W=8)` 预填充 | `DFlash2-Q4 (W=8)` 解码 | `MTP (W=16)` 预填充 | `MTP (W=16)` 解码 | 显存 / 温度（`GPU0 / GPU1`） |
-| :--- | ---: | ---: | ---: | ---: | :---: |
-| `16K` (`16,000`) | `8,984.7`（`1.78 s`） | `335.6` | `8,923.1`（`1.79 s`） | `435.7` | `19.8 / 19.2 GiB` · `38–50°C` |
-| `64K` (`65,152`) | `8,975.1`（`7.26 s`） | `308.8` | `8,702.1`（`7.49 s`） | `353.6` | `19.8 / 19.2 GiB` · `43–53°C` |
-| `128K` (`130,688`) | `8,642.6`（`15.12 s`） | `285.7` | `8,389.7`（`15.58 s`） | `373.9` | `19.9 / 19.3 GiB` · `50–58°C` |
-| `256K` (`261,760`) | `8,073.8`（`32.42 s`） | **`340.1`** | `7,856.0`（`33.32 s`） | `295.3` | `19.9 / 19.3 GiB` · `56–61°C` |
-| `512K` (`523,904`) | `7,303.8`（`71.73 s`） | `229.3` | `7,152.5`（`73.25 s`） | `214.6` | `20.0 / 19.4 GiB` · `58–61°C` |
-| **`1M` (`1,048,192`)** | **`6,156.3`（`170.26 s`）** | **`268.8`** | **`6,058.0`（`173.03 s`）** | **`226.1`** | **`20.0 / 19.4 GiB` · `58–61°C`** |
+| 检索锚点 | |
+|---|---|
+| 显卡 | NVIDIA Tesla T4（`10de:1eb8`）· Tesla T4G（`10de:1eb4`）· 16GB · 70W TDP · 40 SM · TU104 · Turing `sm_75` |
+| 模型 | Qwen4-35B-A3B —— GSQ-RCO IQ3_XXS 或 UD-IQ4_XS（GGUF） |
+| 引擎 | Shale v0.8.0（`strata-poly`，CUDA 12.x / 13.x，Linux） |
+| 成绩 | 读入 1,744 – 1,938 tok/s · 出字 54 – 118 tok/s · 32K 不掉速 · 零精度退化（`meanKLD = 0`、`ΔPPL = 0.000%`） |
+| 硬件手册 | T4G 1/4 Tensor Core 软锁解锁 · 关 ECC 换 1 GiB 显存与带宽 |
 
 ---
 
-## 单卡参考基线 — 单张魔改 RTX 2080 Ti 22GB (`sm_75`, 320W) · `Shale v0.6`
+## 一句话总结
 
-- **实测平台**：单张魔改 **NVIDIA RTX 2080 Ti 22GB**（`TU102`，Turing `sm_75`，68 SM，352-bit GDDR6 **616 GB/s**，甜点频点 7400 MHz MEM / +90 MHz GR，320W 功耗墙，单块最大动态共享内存 64 KiB，无 `cp.async`、无原生 BF16/FP8）+ Intel Xeon E5-2698B v3（2014 年 Haswell-EP）+ 128 GB DDR3 + PCIe 3.0。
-- **测试模型与显存占用**：`Qwen4-35B-A3B`（`SC117` 权重级去拒绝 **`GSQ-RCO IQ3_XXS`**，40 Trunk 层 [30 GDN + 10 QSA] + 1 MTP 侧载层 `qwen4-mtp-1207.gguf` + `80,512` 行波次对齐双语草稿词表 `qwen4-draft-80512-bilingual.bin`），**`10,496 / 10,496` 全专家 100% 常驻显存**（`11.8 GiB`，`0` CPU 溢出），**`256K` 纯显存热环（`--kv-resident 262144`）+ `512K` UVA 混合环（`--max-context 524288`）**，稳态峰值显存 **`~21.0–21.3 GiB`**。
+- **和 RTX 2080 Ti 同为 `sm_75`，瓶颈完全不同。** T4 / T4G 只有 40 个 SM（2080 Ti 是 68 / 92 个），显存 **16GB 而不是 22GB**，
+  显存带宽约一半，**70W 功耗墙、没有外接供电**，而且**只有一张卡**（没有 NVLink，不能用 `--tp 2`）。上游 Shale 把 10,240 个专家
+  全部常驻在两张卡里；T4 上只能放下 **66 – 92%**，其余从 SSD 按需读入。所以这里的活是专家换页路径、KV 环和功耗墙，不是张量核并行度。
+- **日常用 GSQ-RCO IQ3_XXS**（出字最快，专家驻留率最高）。**UD-IQ4_XS** 是质量优先线（写代码 / JSON 时加 DFlash2）。
+- **两个硬件解锁，都实测过：** T4G 出厂 Tensor Core 是 1/4 速率（解锁后 FP16 14.9 → 41.2 TFLOPS）；ECC 出厂默认开着，占掉 1 GiB（15,360 → 16,384 MiB）。
+- **真正起作用的软件修复有四项**（PLE 行预取、KV 环回绕腐坏根修、`--kv-resident 65536`、MTP 窄环规避），都已经写进启服脚本，
+  只有出问题时才需要了解。
+- **所有数字都是真卡实测**，单卡、70W。站不住的方向列在[已证伪的死胡同](#六已证伪的死胡同别重复踩坑)。
 
-| 实测场景（`Shale v0.6`，单张魔改 RTX 2080 Ti 22GB，320W） | 采样 / 口径 | 实测吞吐与结果 |
-| :--- | :---: | :--- |
-| **16K 冷启动预填充（`code16k`）** | `cached=0`, 16,384 tok | 均值 **`5,950.0 tok/s`**（中位 `5,952.2`）· 峰值 **`5,954.6 tok/s`**（仅 **`~2.75 s`** 读完 16K） |
-| **中文长写（`ZH_2048`）** | `T=0.7, top_p=0.9` | 均值 **`266.09 tok/s`** · 峰值 **`288.63 tok/s`**（`10.88–11.44 ms/r`） |
-| **代码实现（`CODE_IMPL`）** | `T=0.7, top_p=0.9` | 均值 **`335.18 tok/s`** · 峰值 **`345.18 tok/s`**（`12.58–13.01 ms/r`） |
-| **4K 代码续写（`CODE_4K`）** | `T=0.7, top_p=0.9` | 均值 **`440.43 tok/s`** · 峰值 **`528.60 tok/s`**（草稿接受率 `98.7%`） |
-| **16K 代码续写（`CODE_16K`）** | `T=0`, 16K ctx | 均值 **`549.52 tok/s`** · 峰值 **`583.81 tok/s`**（净产出 `8.00 tok/r`，`13.70 ms/r`） |
-| **代码重构（`CODE_EDIT`）** | `T=0` / `T=0.7`, 1.6K ctx | `T=0` **`540.18`**（峰 **`574.38`**）· `T=0.7` **`521.56`**（峰 **`540.08`**） |
-| **510K 跨界长上下文（`498.0K`）** | `256K` 显存 + `512K` 内存，`T=0.7` | 冷预填充 **`3,987.8 tok/s`**（`127.88 s`）· 解码 **`188.04 tok/s`**（显存 `21,277 MiB`） |
-| **多并发聚合吞吐（`--batch 8`）** | `B=8`，`8K` ctx，`T=0.3` 数学 | 聚合 **`413.43 tok/s`**（**`3.29×`** vs `B=1`），E2E **`373.83 tok/s`**，数学 **`8/8` 全对**（`18,010 MiB`） |
-| **防前端小上限截断（`min_max_tokens=32768`）** | 客户端刻意传 `max_tokens=4096` | 自动抬升至 `32,768`；完整输出 **`9,335–9,783` tok** 单文件 HTML5（`270.2–314.6 tok/s`，`finish=stop`） |
+## 1. 为什么 T4 / T4G 是一道单独的题
 
-### 长上下文全梯度实测曲线（`16K → 510K`，同机连续冷预填充 + `T=0.7` 解码）
+| | Tesla T4 / T4G | 上游 Shale v0.8 的目标卡（仅作对照） |
+|---|---|---|
+| SM 数 | **40**（T4G：48 个里的 40 个，缺的 8 个是熔丝屏蔽，见 §3.1） | 每张 68 – 92 个，两张卡 |
+| 显存 | **16GB**（开 ECC 时 15,360 MiB） | 22GB × 2 |
+| 功耗 | **70W**，只有插槽供电，读入全程顶满 | 250W |
+| 专家 | **UD 6,756 / 10,240 · IQ3 9,632 / 10,496 常驻**，其余从 SSD 换入 | 10,240 / 10,240 全常驻 |
+| 上下文 | 实测到 32K，`--max-context 131072` | 显存内到 1M |
 
-| 上下文规模 | 层级 | 冷预填充 (`tok/s`) | 预填充耗时 | `T=0.7` 解码 (`tok/s`) | 峰值显存 |
-| :--- | :---: | ---: | ---: | ---: | ---: |
-| `16.0K` (`16,384`) | `HOT_VRAM` | `5,495.0` | `2.98 s` | `262.19` | `21,136 MiB` |
-| `64.0K` (`65,536`) | `HOT_VRAM` | `5,326.9` | `12.30 s` | `307.47` | `21,197 MiB` |
-| `128.0K` (`131,072`) | `HOT_VRAM` | `5,021.1` | `26.10 s` | `289.59` | `21,281 MiB` |
-| `192.0K` (`196,608`) | `HOT_VRAM` | `4,856.5` | `40.48 s` | `211.41` | `21,244 MiB` |
-| `256.0K` (`262,144`) | `HOT_VRAM` | `4,660.1` | `56.25 s` | `209.90` | `21,276 MiB` |
-| `384.0K` (`393,216`) | `HYBRID_COLD_RAM` | `4,281.5` | `91.84 s` | `189.00` | `21,262 MiB` |
-| `498.0K` (`509,952`) | `HYBRID_COLD_RAM` | **`3,987.8`** | `127.88 s` | **`188.04`** | `21,277 MiB` |
+下面两条决定了这里的每一项优化：
 
-### 多并发聚合吞吐（`--batch B --max-context 8192`，`T=0.3` 数学题）
+1. **半驻留 MoE。** 专家要从盘里流式读入，SSD 缺页的每一次停顿都直接变成首字延迟。第一个收益来自消灭这些停顿（§3.3），不是把内核写快。
+2. **70W 功耗墙。** 读入期间显卡一直顶在 70W，SM 主频在 1290 – 1590 MHz 之间随内核耗电浮动——张量核常常在等电。
+   收益来自**每个词元更少的指令和能耗**，不是更多并行度。
 
-| 并发数 `B` | 聚合解码 (`AGG tok/s`) | 相对 `B=1` 倍率 | 单路速度 (`tok/s`) | 含 Prefill 端到端 (`E2E tok/s`) | 峰值显存 |
-| :---: | ---: | :---: | ---: | ---: | ---: |
-| `1` | `125.65` | `1.00×` | `125.65` | `122.50` | `16,567 MiB` |
-| `2` | `169.42` | `1.35×` | `84.71` | `161.96` | `16,783 MiB` |
-| `3` | `256.82` | `2.04×` | `85.61` | `243.37` | `16,988 MiB` |
-| `4` | `317.46` | `2.53×` | `79.37` | `297.85` | `17,181 MiB` |
-| `5` | `350.04` | `2.79×` | `70.01` | `325.91` | `17,415 MiB` |
-| `6` | `375.12` | `2.99×` | `62.52` | `347.30` | `17,604 MiB` |
-| **`8`** | **`413.43`** | **`3.29×`** | **`51.68`** | **`373.83`** | **`18,010 MiB`** |
+## 2. 最终实测成绩
 
-### 辟谣：为什么 `GSQ-RCO IQ3_XXS` 不是掉光智商的普通 3-bit？
-很多人看到文件名里的 `IQ3` 就以为是把精度砍废的极限压缩版。本生产栈挂载的是 ISTA-DASLab 的 **非均匀混合精度 `GSQ-RCO` 方案（全模型 911 个张量，均摊 `3.25 bpw`）** + **SC117 权重级外科去拒绝**：
-- **100% 保留原版 BF16 / F32**：词嵌入（`1.02 GB`）、20.5B N-gram 查表（`40.96 GB`）及全部 Norm/Router（`413` 个张量）零压缩保留原生精度。
-- **核心层锁死 `Q8_0`（280 个）与 `Q6_K / Q5_K / Q4_K`（78 个）**：共享专家、GR 注意力投影与输出头（`output.weight: Q6_K`）死保逻辑推理精度；仅对高度冗余的 256 选 8 路由专家使用 Gumbel-Softmax 优化码本压缩。
-- **精度与无审查铁证**：ISTA-DASLab 官方全套基准均分 **`76.08` vs 原版 BF16 `75.91`（保留率 `100.2%`）**；`Shale v0.6` 对拍未修改官方上游在 `63K` 真实长对话取得 **`Top-1 = 64/64 (100.00%)`**（`meanKLD = 7.421e-04`），`352K` 跨 256K 边界三针 NIAH 100% 精确召回。
+口径：单张 T4G，已解锁 Tensor Core，**关 ECC（16,384 MiB）**，70W，模型在 NVMe 上，新起进程，`--prompt-batch 2048`、
+`--stage-ring 1`、无画像、不冻结专家、`--temperature 0`，出字 128 个词元。读入 = 提示词处理速度；出字 = 生成速度。
+**出字速度与内容强相关**（草稿采纳率 17% – 93% 都有），同配置各趟之间有 ±20% 跳动。
 
-### 重要声明：量化模型选型与防重复思考 / 思考链崩塌指南
+### 读入（tok/s，`--kv-resident 65536`，冷读 = 新进程第一次读盘）
 
-> **部署前必读**：社区反馈的**“重复思考 / 思考链（CoT）崩塌 / 只思考不输出正文或中途截断”**问题，绝大多数并非内核计算漂移，而是由**低比特量化版本不一致**、**贪心采样**或**前端小 `max_tokens` 截断**导致。为避免踩坑，请务必按以下说明配置：
+| 线 | 2K | 4K | 8K | 16K | 32K |
+|---|---|---|---|---|---|
+| **GSQ-RCO IQ3_XXS** | 1783 | 1882 | 1924 | **1938** | **1913** |
+| **UD-IQ4_XS** | 1744 | 1828 | 1840 | 1828 | 1779 |
+| 上游原版 Strata 0.2.33，同一块卡 | 806 – 840（页缓存已热） | | | | |
 
-1. **量化模型尽量与本仓库实测版本保持一致（强烈推荐 `GSQ-RCO IQ3_XXS`）**：
-   - 同名 `IQ3_XXS` 的不同量化配方差异极大。本仓库全部质量审计与测速基于 **ISTA-DASLab 非均匀混合精度 `GSQ-RCO IQ3_XXS`（均摊 `3.25 bpw`）**（`SC117` 去拒绝版），其词嵌入、Norm、Router、共享专家、注意力投影与输出头均保持高比特精度。
-   - 其他激进压缩的普通 / 动态低比特 `IQ3_XXS` 变体（例如对敏感层压缩过重的 `UD-IQ3_XXS`）在多轮长考任务中**显著更容易出现重复思考与思考链崩塌**。
-   - 若无法使用同款 `GSQ-RCO IQ3_XXS`，建议优先换用更高精度的量化（如显存允许时选 `Q4_K_M` / `UD-Q4_K_XL`），避免混用未验证的极限 `IQ3_XXS` 权重。
-2. **防重复思考、思考链崩塌与截断的推荐配置（`v0.6` 已内置）**：
-   - **日常/长考严禁贪心采样（`T=0`）**：请使用预设非贪心参数（`"temperature": 0.7`, `"top_p": 0.9`）；长上下文与多轮 Agent 下开 `T=0` 极易陷入死循环复读。
-   - **开启服务端自动破环 `"reasoning_loop_recovery": "recover"`**（[`presets/rtx2080ti-22gb-mod.json`](./presets/rtx2080ti-22gb-mod.json) 已默认开启）：一旦检测到 `<think>` 陷入重复思考循环，服务端会自动收束思考链并恢复正常正文输出，避免无限烧 token。
-   - **不要默认拉高 `presence_penalty`**：实测 `presence_penalty=0.6` 会损伤复杂工程/3D 代码质量，因此默认预设保持关闭；仅当你换用了其他量化且仍偶发复读时，再轻度开启（如 `0.2–0.4`，配合 `STRATA_GPU_PENALTY_V05=1` 全 GPU 加速）。
-   - **开启防前端小上限截断**：服务端保持 `"answer_room": false` + `"min_max_tokens": 32768`，避免聊天前端默认下发 `4096`/`8192` 的 `max_tokens` 把长思考直接腰斩导致空回复或代码未闭合。
-   - **`v0.6` 引擎底层已同步修复**：补齐了 `gpu_sample` `top_k=0` 溢出回退与 `Engine::load_state()` 状态同步重置，消除长会话下的采样路径异常。
-3. **GPU 视觉塔（`"vision": { "gpu": true }`）— 双卡 v0.8 已实测支持，单卡 22GB 仍建议保持关闭**：
-   - **双卡 44GB（`--tp 2`, `v0.8`）**：已完整实测打通！使用 `-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75-real` 编译 `terminal/tools/vision`，服务端设 `--vram-reserve-mib 1536` 并开启 `"vision": { "gpu": true }`（`0.4 s` 加载、`819 MiB` 显存，可与 `1M` 全显存 `Q4_K_M` + `DFlash2-Q4` 同驻运行）。
-   - **单卡 22GB**：若同时跑 `256K` 热环 + 100% 全专家常驻，仍请保持 `"vision": { "gpu": false }`（CPU 视觉）避免 OOM。
+暖读与冷读相差 1% 以内（IQ3 2K 1778 – 1784、32K 1837 – 1903；UD 2K 1800 – 1808、32K 1714 – 1742）。
+上游那一行是经 HTTP 测的，出字内容不同且草稿关闭——只作量级参照，不是同口径对照。
 
----
+### 出字（tok/s，同口径）
 
-## 版本演进表（`v0.1` → `v0.8`）
+| 线 | 2K | 8K | 16K | 32K |
+|---|---|---|---|---|
+| **GSQ-RCO IQ3_XXS** | **117**（暖 118） | 79（暖 108） | 87 | 75（暖 77） |
+| **UD-IQ4_XS** | 58（暖 61） | 50（暖 57） | 53（暖 54） | 56（暖 52 – 56） |
+| 上游原版 Strata 0.2.33，同一块卡 | 17 – 27 | | | |
 
-> **严谨口径**：`v0.1`–`v0.3.1` 演进基线采用封存 `Qwen4-35B-A3B`（`IQ3_S`），纯软件与 `+1207 MTP` 严格分列；`v0.3.3`–`v0.6` 借助通用 `5×5` 持久化 `IQ2/IQ3` MoE，单卡 100% 显存常驻运行 `SC117` 去拒绝 `GSQ-RCO IQ3_XXS` + `1207 MTP`（`v0.6` 升级为 `256K` 纯显存热环 + `512K` UVA 混合环 + `80,512` 双语平衡草稿词表）。
+**32K 不掉速。** 在 `--kv-resident 65536` 之前，读入在 16K 处有悬崖：UD **400 → 1780** tok/s，IQ3 **409 → 1890**（+345% / +362%）；
+32K 从 396 / 404 升到 1725 / 1845。
 
-| 版本 / 标签 | 核心 Turing (`sm_75`) 架构突破 | 实测里程碑 |
-| :--- | :--- | :--- |
-| **`v0.1`** (`shale-v0.1-frozen`, C8–C13) | `sm_75` FP16 GDN Tensor Core（`2.95×`）、全 Trunk 40 层 Decode CUDA Graph、无 Bank 冲突 128 线程 `m8n8k16` INT8 TC 稠密/GR 与 `IQ3_S` MoE、0-ULP 精确 Split-3/3 剪枝 LM Head（`T=0`）。 | 纯软件 `299.1 tok/s`（`+MTP` `326.5 / 338.5 tok/s` `cf128`）；峰值 `19.23 GiB`。 |
-| **`v0.2`** (`v0.2.0`, C14–C15) | Turing 64 KiB SMEM 紧缩（修复 `+640 B` 溢出，解锁 `Q4_K/Q5_K` `NJ=8 / 512 th` Prefill）、Decode 胶水核融合与 `float4` 向量化。 | 16K Prefill **`2,543.9 tok/s`**；`cf128` 纯软件 **`301.0`** / `+MTP` **`342.8 tok/s`**；`19.19–19.21 GiB`。 |
-| **`v0.3`** (`shale-v0.3-release`, `76f086807`) | Tile-Local SoA + `S=8` 持久化 MoE 巨核（`Arch 1+2`）；`sm_75` INT8-TC Flash-Decode 与 FP16-TC FlashAttention（`Arch 4/4B`）；1-Step MTP CUDA Graph（`Arch 3`）；`0 B` 填充 Dense/`Q8_0` 双平面 SoA + 全词表 GPU `T>0` 采样（`Arch 5`）。 | 16K Prefill **`2,891.8 tok/s`**；`cf128` **`403.3 tok/s`**（`+MTP`）；D2H 直降 **`-99.69%`**；`18.40 GiB`。 |
-| **`v0.3.1`–`v0.3.5`** (`v0.3.5`, `db36253f1`) | **UVA 512K 混合热冷环 QSA**、**5×5 通用持久化 `IQ2/IQ3` MoE（`39/40` 层）**、**`99.61%` Verify-Tail CUDA Graph**、**100% 无损 GPU Leviathan 投机拒绝采样**、**`Q6_K IMMA.8816` 全 `M=3..8`**、**Turing `MATCH.ANY` QSA Indexer（`2.09×`）** 与 **`131,072` 双语草稿词表**。 | 16K Prefill **`2,819.5 tok/s`**；实机 3D 鹈鹕 **`240.1 tok/s`**；`code16k` **`466.9 tok/s`**；`128K` 热环 + `512K` UVA 仅 **`18.85 GiB`**。 |
-| **`v0.4`** (`shale-v0.4-m15-hotfix-release`, `M1–M15`) | **全链路 Turing FP16 Tensor Core 预填充重构（`0 B` 额外常驻显存）**：QSA Union SMEM 位图（`M1`）、零溢出 `i8m_k128` + 原生 `IQ1_M (T=29)`（`M2/M12`）、2-CTA 单平面 FP16TC GDN（`M3/M13`）、满速 FP16TC Dense K-Quant/`Q8_0`/BF16（`M7/M10`）、FP16TC QSA 索引器（`M9`, `4.65×`）、MoE 128-bit FP16 写回 + Dual-KV `Bc=16`（`M14`）、GDN `qkv_`/B.wo 直出 FP16 + 半尺寸 FP16 Embed H2D（`M15`）。 | 16K 冷预填充 **`2,808 → 稳态 5,571.7 / 峰值 5,941.6 tok/s`**（**`2.00×–2.11×`**），`M=1` 解码 `0.0%` 回归，`0 B` 额外显存。 |
-| **`v0.5`** (`v0.5.0`, `D1–D6-D` + `81a234f42`) | **六阶段图灵解码与全 GPU 滑窗惩罚攻坚**：Dense SoA & BF16 Router Split-K（`D1`）、融合 GR Down TC 与 SharedExp SwiGLU+Q8_1（`D2`）、**零快照 GDN 乒乓状态 Bank**（`D3`）、单图切 Bank + Layer-0 PLE 重叠 + Spin Sync（`D4`）、SMEM 位图去重 `route_and_group_lpt`（`D5`）、融合 K+V UVA 写入 + 68-SM `fdec` Split-KV（`D6-B`）、**全 GPU 零溢出滑窗惩罚核 + Tail Graph Mode 4（`D6-D`）**。 | 4K `T=0.7` 代码 **`534.1 tok/s`**；16K 代码 **`505.8–511.1 tok/s`**；开惩罚中文 **`250.64 tok/s`（`+18.1%`）**；40 轮 3D 鹈鹕均值 **`245.93 tok/s`**（峰 **`315.3`**）。 |
-| **`v0.6`** (`v0.6.0`, `STRATA_*_V06`) | **512K 跨界长上下文与解码气泡全面攻坚**：2-Pass `float4`+`MATCH.ANY` QSA Top-K 与 L2 多 T FP16 TC QSA Score（`STRATA_PF_LONGCTX_V06`）、SM 感知持久化 MoE CTA 调度（`STRATA_MOE_CTA_V06`）、**2KB 合并突发 UVA 冷 KV 预填充暂存池（`STRATA_PF_512K_V06`，510K 预填充 `+34.5%`）**、**零额外显存每层 GPU 跨步冷块缓存 + 15-bit QSA Top-K（`STRATA_DEC_512K_V06`）**、**`80,512` 波次对齐双语草稿词表 + `O(1)`/Top-64 `spec_finalize`（`A-1`，草稿头降耗 `-34.6%`、省 `84 MiB` 显存）**、消除图重捕与内存轮询气泡（`A-2a`）、低寄存器 Split-K 与 `uint4` 4 行 BF16 GEMV（`A-3a`）、`Engine::load_state()` 同步状态修复、`gpu_sample` `top_k=0` 兜底及 **`server.py` `min_max_tokens` 防客户端小上限截断**。 | 16K PF 峰值 **`5,954.6 tok/s`**；中文长写 **`266.1`（峰 `288.6`）**；16K 代码 **`549.5`（峰 `583.8`）**；510K PF **`3,987.8`** / 解码 **`188.0 tok/s`**；`B=8` 聚合 **`413.4 tok/s`（`3.29×`）**；`256K` 显存热环 + `512K` UVA。 |
-| **`v0.8`** (`v0.8.0`, `08f81ff09` + `a97400797`) | **双卡 NVLink TP=2（`--tp 2`）与真 1M 全显存 `Q4_K_M` 全面封板（全核 0-spill）**：无锁双卡 NVLink P2P 运行时（`tp2_runtime.{hpp,cu}`）、GGML 零反量化按行/块切片（`tp2_weight_slice.hpp`）、0-SM Copy-Engine 异步 NVLink 三路重叠、TP=2 常驻 FP16 稠密权重缓存 + `PB=4096`、8/8 零溢出 `fattn_q8` HMMA、双卡异步 `behind_states`、加载期双平面 `Q8_0` SoA GR、128-slot LPT 持久化 MoE（`W=1..16`）、`Q6_K m8_4w` + `bfly Q8 IMMA M5..16` + `uint4 BF16 M16` + TP=2 `DFlash2-Q4` 与 `D-cut (0.03)`，并集成 `serve.server` 只读历史防重复工具调用守卫（`a97400797`）与 CUDA `sm_75` GPU `strata-vision` 同驻。 | **16K PF `10,007.3`（`IQ3`）/ `9,800.8`（`Q4`）**；**代码峰值 `929.9–973.4 tok/s`（`W=16`）**；**13 项综合均值 `443.7`（主力 `467.7`）**；**真 `1M` 全显存 `q8_0` `6,156.3 PF / 268.8 DEC`**；**`19/20` IQ20 PASS**；`--tp 1` 零回退。 |
+### 四个中文真实场景出字（tok/s，11 条提示词，出字 512，官方 chat 模板，`--kv-resident 131072`）
 
-### 为什么升级到 `80,512` 双语平衡草稿词表（`v0.6 A-1`）？
-在 `Qwen4-35B-A3B` 的 248,320 词表中，`[0..95k)` 为英文/代码/单字节，核心中文多字词集中在 `[95k..152k)`。`v0.3.5` 用 131K 双语词表根治了中文 `-26.4 tok/s` 暗坑；`v0.6` 进一步推出 `--mode bilingual-balanced --wave-align 2176`（对齐 68 SM × 32 行 Turing 波次），在完整保留字节、控制符、UTF-8 半字节、Markdown/数学符号及高频中英代码词的前提下，将草稿头压缩至 **`80,512` 行**（`qwen4-draft-80512-bilingual.bin`），**再省 `84 MiB` 显存**，同时把草稿头延迟砍掉 **`-34.6%`**（`191.0 → 124.9 µs/step`），接受率无损。
+| 线 | 创意写作 | 结构化 JSON / 表格 / YAML | 代码 | 多轮对话 | 11 条中位 |
+|---|---|---|---|---|---|
+| UD-IQ4_XS | 61.4 | 70.7 | 64.3 | 63.0 | 63.8 |
+| GSQ-RCO IQ3_XXS | 74.8 | **113.3** | **115.7** | 100.1 | **106.4** |
 
----
+### 零精度退化验证（teacher-forcing，冻结专家，`--kv-resident` 8192 → 65536）
 
-## 质量铁证与全核零溢出审计（100% PASS）
+| 线 | 位置数 | Top-1 一致 | meanKLD | ΔPPL |
+|---|---|---|---|---|
+| UD-IQ4_XS | 1800 | **1.0000** | **0** | **0.000%** |
+| GSQ-RCO IQ3_XXS | 1800 | **1.0000** | **0** | **0.000%** |
 
-| 审计维度 | 测试口径与覆盖范围 | 实测铁证 | 判定 |
-| :--- | :--- | :--- | :---: |
-| **SASS 全核零溢出审计** | 对全部 `v0.1`–`v0.6` Shale CUDA 核（含 512K 冷块缓存、`spec_finalize`、`gemv_bf16_v06` 等）执行 `cuobjdump -res-usage / -sass` | 全核严格满足 **`STACK == 0 && LOCAL == 0 && LDL == 0 && STL == 0`**（`0` 违规） | **PASS** |
-| **`v0.6` 对拍官方上游 `8K+256` KLD** | 满开 `v0.6` 对拍未修改官方上游 `engine-poly/strata-poly`（8,192 prompt + 256 步） | `PPL 1.85182 → 1.85288`（**`ΔPPL = +0.0571%`**），**`Top-1 = 248 / 256 (96.88%)`**，`meanKLD = 8.265e-03` | **PASS** |
-| **`v0.6` `63K` 真实长对话 KLD** | 63K 真实多轮 Agent 会话（`session-db2ee014`，含 6 轮带图短增量）对拍官方上游 | **`Top-1 = 64 / 64 (100.00%)`**，**`meanKLD = 7.421e-04`**，`PPL 1.20944 → 1.20291`（`-0.54%`），6 轮带图重放 **`0-ULP` 完全一致** | **PASS** |
-| **`352K` 跨 256K 边界三针 NIAH** | `351,661` tokens，三枚密钥分别埋于冷内存（~17K、~168K）与热显存（~334K）并做金额求和 | **`3 / 3`（100%）全召回**，总和 **`18,367,100` 元**完全算对，解码 **`220.6 tok/s`**，`0` 复读 | **PASS** |
-| **防截断与短探测边界测试** | `server.py` 配置 `min_max_tokens=32768`：分别传 `max_tokens=4096`（单文件 HTML5）与 `64`（短探测） | `4096 → 32768` 自动抬升，完整生成 **`9,335–9,783` tok**（`270–315 tok/s`，`finish=stop`）；`64` 保持原上限不被误抬 | **PASS** |
-| **`B=8` 并发数学准确性** | `--batch 8 --max-context 8192`，`T=0.3` 并发数学题压测 | 聚合 **`413.43 tok/s`（`3.29×`）**，数学 **`8 / 8`（100%）全对**，峰值显存 `18,010 MiB` | **PASS** |
+65536 与 8192 走的是同一条环路径，只是环更长；不出环时逐位相同。16K / 32K 上的提升全部来自「不再出环」。
 
----
+## 3. T4 / T4G 专属经验与避坑手册
 
-## 快速编译、生成 80K 双语草稿词表与运行（`sm_75` Turing）
+### 3.1 硬件解锁 #1 —— T4G 出厂 Tensor Core 是 1/4 速率（`10de:1eb4`，仅 T4G）
 
-### 1. 编译（`sm_75` 推理主引擎 + CUDA GPU 视觉塔）
-```bash
-# 主引擎（同时支持单卡 --tp 1 与双卡 NVLink --tp 2）
-cmake -S engine -B build-shale-sm75 -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES="75-real" \
-  -DSTRATA_GEOMETRY=flash_next \
-  -DSTRATA_ENABLE_CUDA=ON
-cmake --build build-shale-sm75 --target strata-poly -j $(nproc)
+我们实测确认：T4G（TU104）出厂时 Tensor Core 处在 `SS0/SS1` **软锁状态，只有 1/4 速率**。同一块卡，70W：
 
-# CUDA sm_75 GPU 视觉塔（双卡 44GB 1M 全显存同驻，仅占 ~819 MiB 显存）
-cmake -S terminal/tools/vision -B build-vision -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_VISION_CUDA=ON \
-  -DCMAKE_CUDA_ARCHITECTURES="75-real"
-cmake --build build-vision --target strata-vision -j $(nproc)
+| 指标 | 锁定态 | 解锁态 |
+|---|---|---|
+| 关键 MMA 指令耗时 | 32 cyc | **9.8 cyc** |
+| FP16 吞吐 | 14.9 TFLOPS | **41.2 TFLOPS** |
+| INT8 吞吐 | 32.5 TOPS | **71.4 TOPS** |
+
+- **补丁（两个文件）：** [`extras/t4g-gpu-unlock/t4g-1eb4-flr-bypass.patch`](extras/t4g-gpu-unlock/t4g-1eb4-flr-bypass.patch)，
+  基于上游 [`Zagitta/gpu-unlock`](https://github.com/Zagitta/gpu-unlock) `326ba8f`：`recipes.c` 把设备号 `0x1eb4` 登记为 `TU104` 卡，
+  `unlock_610.c` 让 `turing_layout` 家族豁免 `PCI_EXP_DEVCAP_FLR` 检查（原版 PR #294 遇到 T4G 会报 `error=-95`——T4G 的
+  DevCap 里没有 `FLReset+`，而 Turing 家族本来就不走 FLR）。
+- **它在 initramfs 里、NVIDIA 驱动绑定显卡之前运行。** 不刷 VBIOS，不永久改动显卡，每次开机重新生效。
+- **安全部署流程（详见 [`extras/t4g-gpu-unlock/README.md`](extras/t4g-gpu-unlock/README.md)）：**
+  1. 把 `initrd` 与 GRUB 配置各备份到别的盘。
+  2. 准备一个**不带解锁**的兜底启动项，并确认它真能进系统。
+  3. 打补丁，`make install`，加内核参数 `gpu_unlock.targets=all`，更新 GRUB / initramfs。
+  4. **彻底断电冷启**（放电约 30 秒）。只做热重启是否生效没有验证过。
+  5. `dmesg | grep -i gpu_unlock` 确认已处理、无 `error=-95`，再跑一遍 MMA 基准确认速率翻上来。
+- **别再找缺的 8 个 SM。** T4G 是完整 TU104（48 SM）里的 40 个。我们读了熔丝状态（`NV_FUSE`）确认：缺的 8 个 SM（GPC 5）是
+  **出厂 OTP 硬件熔丝写死屏蔽**的，不是寄存器软锁，纯软件不可解；70W 墙下就算解开了也没有收益。
+  任何「解锁 T4G 全部 48 SM」的说法，请对方拿出可复现的实测证据。
+
+### 3.2 硬件解锁 #2 —— 关 ECC（T4 / T4G 通用：+1 GiB 显存、更多带宽）
+
+```sh
+sudo nvidia-smi -e 0     # 关 ECC，需重启生效；恢复用：sudo nvidia-smi -e 1
 ```
 
-### 2. 生成 `80,512` 波次对齐双语草稿词表（`qwen4-draft-80512-bilingual.bin`）
-```bash
-python3 tools/build_draft_vocab.py \
-  --k 80512 \
-  --mode bilingual-balanced \
-  --wave-align 2176 \
-  --tokenizer /path/to/qwen4/tokenizer \
-  --out /path/to/qwen4-draft-80512-bilingual.bin
+| | ECC 开（出厂默认） | ECC 关 |
+|---|---|---|
+| 可用显存 | 15,360 MiB | **16,384 MiB** |
+| 有效显存带宽 | 基线 | **+6 – 10%** |
+| 常驻专家 | 较少 | **多塞 586 – 828 个 MoE 专家**（IQ3 驻留率约 99.8%） |
+
+代价是失去显存纠错：单机推理可以接受，长期训练请保持 ECC 开启。**本文所有数字都是 ECC 关的状态下测的。**
+对半驻留 MoE 来说，1 GiB 不是余量——它就是不用再从 SSD 换入的专家。
+
+### 3.3 软件：真正起作用的四项修复
+
+| 修复 | 没有它时的症状 | 做了什么 |
+|---|---|---|
+| **`FAST_PLE` + engram-Q8_0 行预取** | 冷读时 1 – 2.8 秒的 SSD 缺页停顿 | 加载模型时就把提示词对应的 PLE 行预取出来，专用线程顶满 NVMe 队列深度，再把预取藏到加载和上一个 call 后面。冷启动与热启动差 1% 以内，结果不变（0-ULP） |
+| **`UVA QSA` 环回绕腐坏根修** | IQ3：8K 崩溃 · UD：8K **静默答错** | KV 环回绕后 UVA QSA 热/冷环路径会读到腐坏数据。从根上修掉，不是规避 |
+| **`--kv-resident 65536`** | 读入在 16K 掉到约 400 tok/s 的悬崖 | 到 32K 都不出环。输出逐位相同（见上表） |
+| **`STRATA_MTP_KV_WINDOW=0`**（仅 IQ3） | 出字阶段 MTP 窄环第一次回绕时 `draft: an illegal memory access` | 关掉 MTP 窄环，回绕后草稿采纳率依然高。根因没找到——compute-sanitizer / cuda-gdb 下不复现。欢迎 PR |
+
+另外移植了 **`--control-vector-scaled`**：整段进 CUDA Graph（投影模式、每层方向：`--cvec-mode project --cvec-dir per-layer`），
+开销约 1%。默认不带，零开销。
+
+**为什么是 65536 而不是 131072：** 131072 在 32K 出字更快（UD 57.7 / IQ3 83.5，对 52.2 / 61），但 IQ3 的 2K 出字从 118 掉到
+81 – 94（5 趟一致，−25%），UD 2K 读入 −2.5%。日常对话几乎都在 4K 以内，所以定 65536。长文优先可以 `KV_RESIDENT=131072`，
+但要清楚它**不是逐位等价**（走另一条路径，多驻留 139 / 199 个专家）。
+
+**DFlash2 —— 只在划算的地方用。** 可选草稿模型（魔搭 `RadixArk/Qwen4-35B-A3B-Dflash2`，占 660 MiB 显存）：
+
+| 线 | 内置 MTP | DFlash2 | 创意写作 | 结构化 | 代码 | 多轮对话 |
+|---|---|---|---|---|---|---|
+| UD-IQ4_XS | 63.8 | **72.1（+13%）** | 61.4 → 60.9 | 70.7 → **86.4** | 64.3 → **80.0** | 63.0 → 67.7 |
+| GSQ-RCO IQ3_XXS | **106.4** | 80.5（**−24%**） | 74.8 → 67.1 | 113.3 → 95.4 | 115.7 → 100.1 | 100.1 → 73.9 |
+
+- **IQ3 线：用自带 MTP 最快，别换。** 换 DFlash2 反跌 24%。
+- **UD 线：写代码 / JSON / 表格时按需开（`DFLASH2=1`）**，散文聊天不用。
+- 猜测解码的输出由目标模型逐个校验，换草稿不改答案分布。
+
+### 3.4 确定性说明
+
+不冻结专家时，专家落位随使用变化，同配置两趟的贪心输出**可能不逐字相同**。这是引擎既有行为，不是本分支引入的。
+
+## 4. 从零复刻 Quick Start
+
+### 4.1 准备
+
+- 一张 Tesla T4 / T4G 16GB，Linux，强烈建议 NVMe
+- CUDA 12.x / 13.x、CMake、Ninja、C++17 编译器
+- 跑服务端的 Python 环境需要 `jinja2 regex psutil numpy`（建议单独建一个 venv）
+- 模型文件（不在本仓库）：
+
+| 线 | 文件 |
+|---|---|
+| GSQ-RCO IQ3_XXS | 主干 GGUF（两片） |
+| UD-IQ4_XS | 主干 GGUF + engram-Q8_0 PLE GGUF |
+| 两条线都要 | `qwen4-draft-80512-bilingual.bin`（可用上游 `tools/build_draft_vocab.py` 自建）· tokenizer 目录 |
+
+### 4.2 选模型
+
+| 选它 | 什么时候 |
+|---|---|
+| **GSQ-RCO IQ3_XXS**（`serve-iq3-xxs.sh`，端口 8081） | 日常聊天、写代码、出字最快——默认选它 |
+| **UD-IQ4_XS**（`serve-ud-iq4xs.sh`，端口 8080） | 答案质量优先，或要用控制向量 |
+
+### 4.3 编译、启服
+
+```sh
+git clone -b t4-prefill-opt https://github.com/fangtang951210/shale-t4 && cd shale-t4
+bash scripts/t4/build-sm75.sh                 # 产物 build-sm75/strata-poly（日志 build-sm75/build.log）
+
+export SHALE_DIR=$PWD
+export SHALE_BIN=$PWD/build-sm75/strata-poly
+export PYTHON=/path/to/venv/bin/python
+export TOKENIZER=/path/to/models/tokenizer
+export DRAFT_VOCAB=/path/to/models/qwen4-draft-80512-bilingual.bin
+export STATE_DIR=/path/to/shale-state         # 运行配置、日志、pid 都落在这里
+
+# GSQ-RCO IQ3_XXS
+MODEL_PATH=/path/to/models/IQ3_XXS-00001-of-00002.gguf ./scripts/t4/serve-iq3-xxs.sh start
+
+# UD-IQ4_XS
+MODEL_PATH=/path/to/models/trunk40-UD-IQ4_XS.gguf \
+PLE_GGUF=/path/to/models/Qwen4-35B-A3B-engram-Q8_0.gguf_file \
+  ./scripts/t4/serve-ud-iq4xs.sh start
 ```
-> 如需加入自定义语料，可附加 `--corpus /path/to/docs /path/to/code`；也可省略 `--draft-vocab-file`，直接使用 `--draft-vocab 151552` 零文件覆盖完整 `[0..151,552)` 中英前缀。
 
-### 3. 运行（双卡 2× RTX 2080 Ti 22GB NVLink `v0.8` 预设 / 单卡 `v0.6` 预设）
-```bash
-# 双卡 NVLink TP=2（Qwen4-35B-A3B Q4_K_M + 真 1M 全显存 + DFlash2-Q4 + GPU 视觉）
-export SHALE_BIN=./build-shale-sm75/strata-poly
-export MODEL_PATH=/path/to/Qwen4-35B-A3B-v4-Standard-Mixed-Q4_K_M.gguf
-export PLE_GGUF=/path/to/Qwen4-35B-A3B-PLE-00002-of-00002.gguf
-export DFLASH2_DIR=/path/to/dflash2
-export DRAFT_VOCAB=/path/to/qwen4-draft-80512-bilingual.bin
-./presets/rtx2080ti-22gb-tp2-nvlink.sh --prompt "用 CUDA 写一个 warp 级归约内核。" --max-new 256
+`start` 前台运行（Ctrl-C 停止并释放显存）；`DAEMON=1 <脚本> start` 放后台。其它子命令：
+`stop`（停服务并确认显存回到 0）· `status` · `restart` · `logs`。
 
-# 服务端模式（已预配 GPU 视觉 vision.gpu=true、1M 上下文与 reasoning_budget_tokens=32768）
-PYTHONPATH=terminal python3 -m serve.server --engine strata --config presets/rtx2080ti-22gb-tp2-nvlink.json
+- **Web UI：** `http://<你的主机IP>:8081/`——原生 Web UI，监控面板在 **Monitor** 里。
+- **API：** `GET /health` · `GET /status` · `GET /metrics` · `/metrics/prometheus` · `GET /v1/models` ·
+  `POST /v1/chat/completions`（支持 `stream: true`）· `POST /v1/messages` · `/v1/completions` · `/v1/responses`
+
+```sh
+curl http://<你的主机IP>:8081/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b-gsq-rco-iq3xxs-t4","messages":[{"role":"user","content":"用一句话介绍你自己"}],"max_tokens":200}'
 ```
-> 单卡 22GB 用户继续使用 `./presets/rtx2080ti-22gb-mod.sh` 与 `presets/rtx2080ti-22gb-mod.json`（`--tp 1` 零回退）。
 
-更多显存档位预设（**22GB 魔改 2080 Ti `v0.6` 实测配置**［`--kv-resident 262144 --max-context 524288`］、**16GB Tesla T4** 与 **11GB 2080 Ti** 显存预算参考预设）及全部 `v0.1`–`v0.6` 可独立开关的环境变量矩阵详见 [`presets/README.md`](./presets/README.md)。
+响应带 `usage` 和 `timings`（读入 / 出字速度、草稿采纳数）。设了 `API_KEY` 时加 `-H "Authorization: Bearer <key>"`。
 
----
+### 4.4 环境变量速查表
 
-## 致谢与协议
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `HOST` / `PORT` | `0.0.0.0` / `8081`（UD 为 `8080`） | 监听地址与端口；只给本机用就 `HOST=127.0.0.1` |
+| `API_KEY` | 空 | 设了就要求 `Authorization: Bearer <key>`；绑 `0.0.0.0` 时建议设 |
+| `CTX` | `131072` | `--max-context` |
+| `KV_RESIDENT` | `65536` | 显存常驻 KV 行数；长文优先可设 `131072`（见 §3.3） |
+| `CVEC` | `0` | `1` = 投影控制向量，需给 `CVEC_PATH`；可选 `CVEC_SCALE`、`CVEC_LAYERS`（默认 `8,33`） |
+| `PROFILE` | `0` | `1` = 用专家画像选常驻专家，需给 `PROFILE_PATH`；`PROFILE_RW=1` 允许回写 |
+| `EAGER` | `0` | `1` = `CUDA_MODULE_LOADING=EAGER`：2K 读入 +6 – 7%，数值不逐位相同 |
+| `DFLASH2` | `0`（仅 UD） | `1` = 换 DFlash2 草稿模型，`DFLASH2_DIR` 指向含 `model.safetensors` + `config.json` 的目录 |
+| `MTP_SLIM` | `0`（仅 IQ3） | `1` = 恢复引擎默认 MTP 窄环（8K 上下文会崩，仅供调试） |
+| `STAGE_RING` | `1` | `0` = 不带 `--stage-ring 1` |
+| `SANDBOX` | `0` | `1` = 在把 `$HOME` 设为只读的挂载命名空间里启服 |
 
-- 本项目基于 **[PolyStrata](https://github.com/simplexai-labs/PolyStrata)** 与 **[Strata](https://github.com/Niko1221/Strata)** 打造，量化基础来自 GGML。
-- 采用 MIT 开源协议，详见根目录 [`LICENSE`](./LICENSE)。
+引擎的 `STRATA_*` 调优开关都写在启服脚本里，不需要手动 export。
+上游自带的 `presets/tesla-t4-16gb.sh` 是较早的显存预算参考配置（`--kv-resident 8192`，未实测），请优先用启服脚本。
+
+## 5. 项目目录地图（只列 T4 相关入口）
+
+| 路径 | 是什么 |
+|---|---|
+| [`README.md`](README.md) · [`README_ZH.md`](README_ZH.md) | 本文档，英文与中文 |
+| [`scripts/t4/build-sm75.sh`](scripts/t4/build-sm75.sh) | 编译 `strata-poly`，为 `sm_75` 生成真实 SASS（`CMAKE_CUDA_ARCHITECTURES=75-real`） |
+| [`scripts/t4/serve-iq3-xxs.sh`](scripts/t4/serve-iq3-xxs.sh) · [`serve-ud-iq4xs.sh`](scripts/t4/serve-ud-iq4xs.sh) | 一键启服脚本：Web UI + OpenAI 兼容 API，实测参数已内置 |
+| [`extras/t4g-gpu-unlock/`](extras/t4g-gpu-unlock/) | T4G Tensor Core 解锁补丁与安全部署指南（**GPL-2.0-only**） |
+| [`terminal/serve/server.py`](terminal/serve/server.py) | 上游 HTTP 服务端 / Web UI |
+| [`presets/tesla-t4-16gb.sh`](presets/tesla-t4-16gb.sh) | 上游的 T4 参考预设（未实测） |
+| [`docs/upstream/`](docs/upstream/) | 上游原版 README 归档 |
+| `engine/` | 引擎源码 |
+
+## 6. 已证伪的死胡同（别重复踩坑）
+
+每一项都在同一块 16GB 卡上做了 ABAB 对照，**都没有合入**：
+
+| 方向 | 看起来 | 实际 | 为什么否决 |
+|---|---|---|---|
+| **70W 墙下 `i8m` 发射 / 延迟受限** | 加并行度有用 | 所有 MoE int8 启动都是发射/延迟受限，不是张量受限也不是显存受限：IMMA 管线活跃 5 – 16%，SM 吞吐 20 – 37%，DRAM 吞吐 25 – 50%，显卡一直顶在 70W | 该降指令数、降能耗；加并行度只会更费电 |
+| k128 IQ AoS（`STRATA_PF_I8M_K128` bit 7） | 新增 30 个内核实例，STACK = 0、LOCAL = 0 | IQ3 4K 读入 1972 → 1900（**−3.6%**） | 负收益 |
+| 整层 SoA（IQ3，`STRATA_T4_SOA_LAYERS=1`） | 读入 +4.9%，出字 86 → 118 | meanKLD 0.215（2K）/ 0.321（4K），TF 困惑度 **+396% / +4883%**，Top-1 62% / 47%，8K 出 **NaN**；UD 读入 −8.9% | 快，但数值是错的 |
+| GR 走 FP16 中间激活（UD） | 省字节 | `q4_gr_norm_v4` 已跑到 251 GB/s（峰值 320）——UD GR 已逼近 GDDR6 带宽墙，上限约 1%；UD 的 up 是 Q6_K，转 Q8_0 不无损 | 放弃 |
+| VMM 批量重映射（读入收尾 547 片） | 省约 48.5 ms / 趟 | 加载末尾报 `zeroing VRAM: invalid argument`，两条线都跑不起来 | 撤回，根因没查清 |
+| KV 环 131072 作默认 | 32K 出字更快 | IQ3 2K 出字 −25%；严格门禁不过（meanKLD 0.12 – 0.13，Top-1 0.78） | 只作可选 |
+
+**已知未解：** IQ3 + MTP 窄环在出字阶段第一次回绕必崩（见 §3.3 的 `STRATA_MTP_KV_WINDOW=0`）。
+
+## 上游致谢与许可
+
+shale-t4 是 [`2954-ly/shale`](https://github.com/2954-ly/shale) **v0.8.0** 的 fork（分支 `t4-prefill-opt`），shale 本身基于
+[PolyStrata](https://github.com/simplexai-labs/PolyStrata) 与 [Strata](https://github.com/Niko1221/Strata)。上游 README 原样归档——
+多卡与 22GB 配置请看它们：
+
+- [docs/upstream/shale-v0.8-README.md](docs/upstream/shale-v0.8-README.md)——上游英文 README（v0.8.0）
+- [docs/upstream/shale-v0.8-README_ZH.md](docs/upstream/shale-v0.8-README_ZH.md)——上游中文 README（v0.8.0）
+- [docs/upstream/polystrata-README.zh-CN.md](docs/upstream/polystrata-README.zh-CN.md)——上游继承下来的旧版简体中文 README
+- [`docs/`](docs/README.md)、[`presets/`](presets/README.md)、[`benchmarks/`](benchmarks/) 下的其余内容都是上游针对其他显卡的资料
+
+| 项目 | 用到了什么 | 许可 |
+|---|---|---|
+| [`2954-ly/shale`](https://github.com/2954-ly/shale) | 上游引擎本体（v0.8.0） | **MIT**——根目录 [`LICENSE`](LICENSE)，上游版权声明原样保留 |
+| [PolyStrata](https://github.com/simplexai-labs/PolyStrata) / [Strata](https://github.com/Niko1221/Strata) | shale 的上游 | 见上游仓库 |
+| ISTA-DASLab · GSQ-RCO | IQ3_XXS 量化方法与模型 | 见模型卡 |
+| Unsloth · UD-IQ4_XS | UD 量化方法与模型 | 见模型卡 |
+| [`Zagitta/gpu-unlock`](https://github.com/Zagitta/gpu-unlock) | T4G Tensor Core 解锁，本仓库的补丁基于它 | **GPL-2.0-only**，仅限 `extras/t4g-gpu-unlock/` |
+| 魔搭 `RadixArk/Qwen4-35B-A3B-Dflash2` | 可选草稿模型 | 见模型卡 |
+
+**一句话说清许可：** 引擎代码是 **MIT**；目录 `extras/t4g-gpu-unlock/` 是一份**独立的 GPL-2.0-only 补丁**，
+引擎代码不链接它、也不引用它。

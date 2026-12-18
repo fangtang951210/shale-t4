@@ -90,7 +90,7 @@ if E["PROFILE"] == "1":
     args += ["--expert-profile", E["PROFILE_PATH"]]
     if E["PROFILE_RW"] != "1":
         args += ["--expert-profile-read-only"]
-# Tuning measured on a T4G 16 GiB at 70 W (see README-T4.md).
+# Tuning measured on a T4G 16 GiB at 70 W (see README.md).
 env = {"STRATA_PF_I8MMA_TURING": "1", "STRATA_Q8_V70": "1", "STRATA_GDN_MMA_TURING": "1", "STRATA_DECODE_GRAPH_SM75": "1",
        "STRATA_DECODE_KERNELS_SM75": "1", "STRATA_DECODE_P3_SM75": "1", "STRATA_LMHEAD_PRUNE_SM75": "0", "STRATA_PF_SM75_COMPACT": "1",
        "STRATA_DECODE_V02_SM75": "1", "STRATA_UVA_QSA": "1", "STRATA_SPEC_REJECT": "1", "STRATA_TAIL_GRAPH": "1", "STRATA_Q6K_IMMA_ALLM": "1",
