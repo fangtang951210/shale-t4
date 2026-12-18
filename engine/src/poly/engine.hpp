@@ -86,6 +86,13 @@ struct Options {
     // the same bytes the read would have read, so no number changes.  Default: none.
     const int32_t* hint = nullptr;
     int hint_n = 0;
+    // SHALE_T4_P3: a control vector on the residual stream (strata/kernels/cvec.hpp), with llama.cpp's flags: the
+    // `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
+    // 8 33 --cvec-mode project --cvec-dir per-layer`.  None by default: nothing is launched or changed without one.
+    std::vector<std::pair<std::string, float>> cvec_files;
+    int cvec_first = -1, cvec_last = -1;   ///< the layers it follows, inclusive (default 1 .. the last)
+    int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
+    int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     bool gpu_experts = true;
     bool dump = false;            ///< print a checksum of every stage, for comparing against llama.cpp
     // A prompt batch.  More tokens a call and a larger staging buffer read a prompt faster, and both take VRAM

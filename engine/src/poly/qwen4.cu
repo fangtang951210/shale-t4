@@ -10,6 +10,7 @@
 #include "strata/kernels/dense_soa_sm75.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/kernels/cvec.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
@@ -42,6 +43,9 @@ void launched(const char* what) {
 }
 
 __device__ __forceinline__ float q4_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+namespace {
+constexpr int CV_MAXK = 16;   ///< n_embd up to 4096 held in registers between the write and the update (SHALE_T4_P3)
+}
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -6333,6 +6337,74 @@ void q4_gr_write(float* r, const float* block_out, const float* inject,
     if (rows <= 0) return;
     launch_pdl(q4_gr_write_kernel, dim3(rows * hc), dim3(256), 0, cs(stream), r, block_out, inject, n_embd, hc);
     launched("q4_gr_write");
+}
+
+// SHALE_T4_P3: q4_gr_write followed by a control vector on each of the hc streams (strata/kernels/cvec.hpp, the
+// engine `strata` applies after the same write):
+//   project:  h <- h - s_l (h . v_l) v_l        v_l = d / |d|, s_l = |d|
+//   add:      h <- h + d
+// The write is q4_gr_write_kernel's, bitwise (r_row[i] = fmaf(bo[i], gw, r_row[i]), the same q4_sigmoid), on the row
+// it just wrote; the dot and the update are strata's cvec_kernel's (a thread's fmaf chain, warp shuffles, the warp
+// sums through shared memory).  A layer with no direction (s_l = 0) or the request flag off gets only the write.
+__global__ void __launch_bounds__(256)
+q4_gr_write_cvec_kernel(float* r, const float* block_out, const float* inject, int n_embd, int hc,
+                        const float* __restrict__ dir, const float* __restrict__ s_tab, const int* __restrict__ on,
+                        int mode, int layer) {
+    pdl_trigger();
+    pdl_wait();
+    const int b = blockIdx.x;
+    const int t = b / hc;
+    const int c = b - t * hc;
+    const float gw = 2.0f * q4_sigmoid(inject[(size_t) t * hc + c] / float(hc));
+    float* r_row = r + ((size_t) t * hc + c) * n_embd;
+    const float* bo = block_out + (size_t) t * n_embd;
+    const float s = s_tab[layer];
+    const bool steer = *on != 0 && s != 0.0f;
+    const float* v = dir + (size_t) layer * n_embd;
+    float x[CV_MAXK];
+    float dot = 0.0f;
+#pragma unroll
+    for (int k = 0; k < CV_MAXK; ++k) {
+        const int i = threadIdx.x + k * 256;
+        if (i < n_embd) {
+            const float xv = fmaf(bo[i], gw, r_row[i]);
+            x[k] = xv;
+            if (steer && mode == 0) dot = fmaf(xv, __ldg(v + i), dot);
+        }
+    }
+    if (steer && mode == 0) {
+        __shared__ float part[256 / 32];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = dot;
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            float p = threadIdx.x < 256 / 32 ? part[threadIdx.x] : 0.0f;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+            if (threadIdx.x == 0) part[0] = p;
+        }
+        __syncthreads();
+        dot = part[0] * s;   // s (h . v)
+    }
+#pragma unroll
+    for (int k = 0; k < CV_MAXK; ++k) {
+        const int i = threadIdx.x + k * 256;
+        if (i < n_embd) r_row[i] = steer ? (mode == 0 ? fmaf(-dot, v[i], x[k]) : x[k] + v[i]) : x[k];
+    }
+}
+
+void q4_gr_write_cvec(float* r, const float* block_out, const float* inject, int n_embd, int hc, int rows, int layer,
+                      void* stream) {
+    if (rows <= 0) return;
+    const float* dir = nullptr;
+    const float* s = nullptr;
+    const int* on = nullptr;
+    if (!strata::kernels::cvec_tables(&dir, &s, &on))
+        throw std::runtime_error("q4_gr_write_cvec: the control vector is not on this device");
+    launch_pdl(q4_gr_write_cvec_kernel, dim3(rows * hc), dim3(256), 0, cs(stream), r, block_out, inject, n_embd, hc,
+               dir, s, on, strata::kernels::cvec().mode, layer);
+    launched("q4_gr_write_cvec");
 }
 
 void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_inject,

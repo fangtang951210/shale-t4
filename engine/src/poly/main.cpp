@@ -2644,6 +2644,11 @@ void usage() {
                  "  --image-pad ID         the token whose runs in --tokens are the pictures' places, a token a row\n"
                  "  --dump-layers          print a checksum of every layer's stages to stderr\n"
                  "  --top-probs N          with --tokens: print the N most likely ids of every step to stderr\n"
+                 "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
+                 "                         format; --control-vector FILE = scale 1), after each layer's FFN write\n"
+                 "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
+                 "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
+                 "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
                  "  --tf-tail N           teacher forcing: read the prompt short of its last N tokens, then feed those one by one\n"
                  "                         and print a tfx top-k line (as --top-probs) for each; no tokens are generated\n"
                  "  --follow ID,ID,...     with --tokens: write these tokens in place of the ones picked, for\n"
@@ -2896,6 +2901,46 @@ int main(int argc, char** argv) {
         else if (a == "--top-p") s.top_p = std::strtof(val(), nullptr);
         else if (a == "--min-p") s.min_p = std::strtof(val(), nullptr);
         else if (a == "--seed") s.seed = std::strtoull(val(), nullptr, 10);
+        else if (a == "--control-vector") o.cvec_files.emplace_back(val(), 1.0f);
+        else if (a == "--control-vector-scaled") {
+            // FILE:SCALE,FILE:SCALE (llama.cpp's): the last ':' splits, so a Windows drive letter is no problem
+            const std::string list = val();
+            size_t at = 0;
+            for (;;) {
+                const size_t comma = list.find(',', at);
+                const std::string item = list.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+                const size_t colon = item.rfind(':');
+                const std::string path = colon == std::string::npos ? item : item.substr(0, colon);
+                const float sc = colon == std::string::npos ? 1.0f : (float) std::strtod(item.c_str() + colon + 1, nullptr);
+                if (path.empty()) {
+                    std::fprintf(stderr, "strata-poly: --control-vector-scaled: expected FILE:SCALE, got '%s'\n", item.c_str());
+                    return 2;
+                }
+                o.cvec_files.emplace_back(path, sc);
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
+        }
+        else if (a == "--control-vector-layer-range") {
+            o.cvec_first = std::atoi(val());
+            o.cvec_last = std::atoi(val());
+        } else if (a == "--cvec-mode") {
+            const std::string m = val();
+            if (m == "project") o.cvec_mode = 0;
+            else if (m == "add") o.cvec_mode = 1;
+            else {
+                std::fprintf(stderr, "strata-poly: --cvec-mode: add or project, got '%s'\n", m.c_str());
+                return 2;
+            }
+        } else if (a == "--cvec-dir") {
+            const std::string d = val();
+            if (d == "per-layer") o.cvec_single = -1;
+            else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
+            else {
+                std::fprintf(stderr, "strata-poly: --cvec-dir: per-layer or single:L, got '%s'\n", d.c_str());
+                return 2;
+            }
+        }
         else if (a == "--tokens" || a == "--eos-ids" || a == "--follow") {
             // @FILE: the list is that file's text (a long prompt's list outgrows Windows' 32K command line)
             std::string v = val();

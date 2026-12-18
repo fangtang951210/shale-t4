@@ -24,6 +24,12 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
 void q4_gr_write(float* r, const float* block_out, const float* inject,
                  int n_embd, int hc, int rows, void* stream);
 
+/// SHALE_T4_P3: q4_gr_write, then the control vector of layer `layer` on each written stream (project: h -= s (h.v) v
+/// with v unit; add: h += d), as strata's cvec_kernel does it (strata/kernels/cvec.hpp).  Needs a vector loaded
+/// (strata::kernels::cvec_upload) on the current device; its request flag off = only the write.
+void q4_gr_write_cvec(float* r, const float* block_out, const float* inject, int n_embd, int hc, int rows, int layer,
+                      void* stream);
+
 /// Fused residual write of the previous sub-layer + per-stream RMSNorm of the next sub-layer + optional Q8_1/i8m quant.
 /// Updates r in place, writes xn [rows, hc * n_embd], and optionally quantizes xn into xq (Q8_1) or i8m_xq (i8m planar).
 void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_inject,

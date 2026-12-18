@@ -273,6 +273,7 @@ private:
     // SHALE_T4_P3 PLE 预取:只把 engram 行的读盘提前(上一 call 的计算期、模型加载期),读到的字节与到时再读相同,
     // h_ple_emb_ 逐位不变。STRATA_T4_PLE_PREFETCH=0 关。
     void prefetch_ple(const int32_t* base, int at, int n, int64_t pos_base, bool fresh) override;
+    bool load_control_vectors(std::string& err);   ///< SHALE_T4_P3: --control-vector-scaled, into cvec_upload's tables
     void ple_prefetch_rows(std::vector<int64_t> rows, int64_t pos, int64_t last);
     void ple(Block& B, int n);
     void gdn(Block& B, int n);

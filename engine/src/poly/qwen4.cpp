@@ -25,6 +25,8 @@ void q4_draft_head_split22_pick_lse(const void* split22_head, const float* x, vo
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/runtime.hpp"
 #endif
+#include "strata/artifact/gguf_reader.hpp"   // SHALE_T4_P3: --control-vector-scaled's GGUF
+#include "strata/kernels/cvec.hpp"
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
 // SHALE_V08_TP2_PHASE2A
@@ -1231,6 +1233,12 @@ void Qwen4::alloc_caches() {
     }
 #endif
 
+    // SHALE_T4_P3: a control vector (--control-vector-scaled): its tables go on the card before a graph is captured
+    if (!opt_.cvec_files.empty()) {
+        std::string ce;
+        if (!load_control_vectors(ce)) throw std::runtime_error("control vector: " + ce);
+    }
+
     if (has_ple_ && runs(ple_layer_)) {
         ple_ring_.assign((size_t) (opt_.batch + 1), {});
         for (auto& rg : ple_ring_) rg.fill(ple_eos_);
@@ -2210,6 +2218,93 @@ void Qwen4::ple_pf_join(PfBatch& b) {
         if (t.joinable()) t.join();
     b.th.clear();
     b.todo.clear();
+}
+
+// SHALE_T4_P3: --control-vector-scaled, strata's own loader (src/program/generate.cpp, load_control_vectors): llama.cpp's
+// common_control_vector_load (every file's direction.<l> times its scale, summed; layer 0 has none, past the model is
+// ignored) and llama_adapter_cvec::apply with the projection-mode patch (project: the unit direction and its norm as
+// the scale), into the tables cvec_upload takes.  src = l (per-layer) or one fixed layer (--cvec-dir single:L, project
+// only); a layer of [first, last] with no direction is not steered.
+bool Qwen4::load_control_vectors(std::string& err) {
+    const Options& o = opt_;
+    const int64_t L = (int64_t) blocks_.size(), N = n_embd_;
+    std::vector<float> data((size_t) (L * N), 0.0f);
+    std::vector<bool> have((size_t) L, false);
+    for (const auto& [path, scale] : o.cvec_files) {
+        try {
+            strata::GgufFile f(path);
+            const strata::MetaValue* arch = f.get("general.architecture");
+            if (arch == nullptr || arch->s != "controlvector") {
+                err = path + ": not a control vector GGUF (general.architecture is not 'controlvector')";
+                return false;
+            }
+            const strata::MetaValue* hint = f.get("controlvector.model_hint");
+            if (hint != nullptr && hint->s != "qwen4exp")
+                std::fprintf(stderr, "strata-poly: %s was made for '%s', not qwen4exp\n", path.c_str(), hint->s.c_str());
+            int found = 0;
+            for (const strata::TensorInfo& t : f.tensors()) {
+                if (t.name.rfind("direction.", 0) != 0) continue;
+                const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
+                if (l < 1 || l >= L) continue;   // layer 0 has no vector; past the model is ignored, as in llama.cpp
+                if (t.type != 0 || t.elements() != (uint64_t) N) {
+                    err = path + ": " + t.name + " must be " + std::to_string((long long) N) + " f32";
+                    return false;
+                }
+                const uint64_t need = (uint64_t) N * sizeof(float);
+                const uint64_t payload = f.file_size() >= f.data_start() ? f.file_size() - f.data_start() : 0;
+                if (t.offset > payload || need > payload - t.offset) {
+                    err = path + ": " + t.name + " is truncated";
+                    return false;
+                }
+                const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
+                for (int64_t j = 0; j < N; ++j) data[(size_t) (l * N + j)] += scale * src[j];
+                have[(size_t) l] = true;
+                ++found;
+            }
+            if (found == 0) {
+                err = path + ": no direction.<layer> tensors";
+                return false;
+            }
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    }
+    const int first = o.cvec_first <= 0 ? 1 : o.cvec_first;
+    const int last = (o.cvec_last <= 0 || o.cvec_last >= L) ? (int) L - 1 : o.cvec_last;
+    const int single = o.cvec_mode == 0 ? o.cvec_single : -1;
+    if (single >= 0 && (single >= L || !have[(size_t) single])) {
+        err = "--cvec-dir single:" + std::to_string(single) + ": the vector has no direction for that layer";
+        return false;
+    }
+    std::vector<float> dir((size_t) (L * N), 0.0f), s((size_t) L, 0.0f);
+    int steered = 0;
+    for (int64_t l = first; l <= last; ++l) {
+        const int64_t src = single >= 0 ? single : l;
+        if (!have[(size_t) src]) continue;
+        const float* d = data.data() + (size_t) (src * N);
+        if (o.cvec_mode == 0) {
+            double nrm = 0.0;
+            for (int64_t j = 0; j < N; ++j) nrm += (double) d[j] * d[j];
+            nrm = std::sqrt(nrm);
+            if (nrm <= 0.0) continue;
+            s[(size_t) l] = (float) nrm;
+            for (int64_t j = 0; j < N; ++j) dir[(size_t) (l * N + j)] = (float) (d[j] / nrm);
+        } else {
+            s[(size_t) l] = 1.0f;
+            std::copy(d, d + N, dir.begin() + (size_t) (l * N));
+        }
+        ++steered;
+    }
+    if (steered == 0) {
+        err = "the control vector has no direction in layers " + std::to_string(first) + ".." + std::to_string(last);
+        return false;
+    }
+    if (!strata::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, N, hc_, err)) return false;
+    // the line strata prints, so a log shows the same thing
+    std::fprintf(stderr, "strata-poly: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
+                 o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
+    return true;
 }
 
 // SHALE_T4_P3 PLE 预取:把「下一个 call / 加载期已知的那段提示词」要用的 engram 行,趁显卡在忙别的先读进来。
@@ -5273,6 +5368,10 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
 }
 
 void Qwen4::layer_tail(Layer&, int il, int n) {
+    // SHALE_T4_P3: a control vector follows this layer's FFN write (strata/kernels/cvec.hpp; --control-vector-scaled),
+    // so the write cannot be folded into the next layer's read: it is done here, with the vector in the same launch.
+    // Without a loaded vector covers() is false and nothing below changes.
+    const bool steer = strata::kernels::cvec().covers(il);
     if (tp2()) {
         if (tp_hc_r_sharded_) {
             const bool fo_f16 = std::exchange(fo_is_f16_, false);
@@ -5301,7 +5400,8 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
             } else
 #endif
             tp2_prefill_rs_half(fo_, hc_n_eff, n_embd_, fo_f16, hc_m0);
-            const bool can_defer_hc = !opt_.dump && !shared_ahead_ && il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple;
+            const bool can_defer_hc = !opt_.dump && !shared_ahead_ && !steer && il + 1 < hi_ &&
+                                      !blocks_[(size_t) (il + 1)].has_ple;
             if (can_defer_hc) {
                 gr_deferred_write_ = true;
                 gr_deferred_fo_f16_ = fo_f16;
@@ -5309,8 +5409,11 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
             }
             const int hc_mid = (tp_rank_ == 0) ? hc_m0 : (hc_n_eff - hc_m0);
             const int hc_r0 = (tp_rank_ == 0) ? 0 : hc_m0;
-            q4_gr_write(r_ + (size_t) hc_r0 * (size_t) hc_dim_, fo_ + (size_t) hc_r0 * (size_t) n_embd_,
-                        gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_, n_embd_, hc_, hc_mid, st_);
+            float* const r_own = r_ + (size_t) hc_r0 * (size_t) hc_dim_;
+            const float* const fo_own = fo_ + (size_t) hc_r0 * (size_t) n_embd_;
+            const float* const inj_own = gr_inj_ffn_ + (size_t) hc_r0 * (size_t) hc_;
+            if (steer) q4_gr_write_cvec(r_own, fo_own, inj_own, n_embd_, hc_, hc_mid, il, st_);
+            else q4_gr_write(r_own, fo_own, inj_own, n_embd_, hc_, hc_mid, st_);
             if (draft_) tp2_prefill_ag_half_f32(r_, hc_n_eff, hc_dim_, nullptr, false, hc_m0);
             else if (eval_wants_logits_) tp2_prefill_bcast_last_r(r_, n, hc_dim_);
             tp_hc_r_sharded_ = false;
@@ -5358,7 +5461,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
             tap_done = true;
         }
         if (std::exchange(moe_left_persistent_, false)) {
-            const bool can_defer_moe = (q4_gr_v05_mask() & 2) && whole_rec_ && !opt_.dump &&
+            const bool can_defer_moe = (q4_gr_v05_mask() & 2) && whole_rec_ && !opt_.dump && !steer &&
                                        il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple &&
                                        tap_dst == nullptr && n_embd_ == 2048 && hc_ == 4 &&
                                        n >= 1 && n <= 8 && df2_tail_slot < 0;
@@ -5373,18 +5476,22 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
             q4_moe_combine_gr_write(r_, fo_, sg_, d_, d_wts_, moe_left_scale_, d_ids_, gr_inj_ffn_,
                                     tap_dst, tap_stride, n_embd_, n_used_, hc_, n, st_);
         }
+        // these paths fold the write into their combine kernel: the vector follows it in strata's own launch
+        if (steer)
+            strata::kernels::cvec_apply(r_, il, n, (int64_t) hc_dim_, nullptr, 0, nullptr, 0, false, cs(st_));
     } else {
         // CUDA parity with the Metal path: when nothing between this layer's tail and the next layer's
         // head reads r_, defer the residual write into that head's gr_read_after_write so its norm kernel
         // performs the write in registers (bitwise: q4_gr_norm_kernel<WRITE_PREV> does r = fmaf(fo, gw, r)
         // exactly as q4_gr_write does), saving one launch and one r_ round-trip per layer.
-        const bool can_defer = !opt_.dump && !shared_ahead_ && il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple &&
-                               df2_tail_slot < 0;
+        const bool can_defer = !opt_.dump && !shared_ahead_ && !steer && il + 1 < hi_ &&
+                               !blocks_[(size_t) (il + 1)].has_ple && df2_tail_slot < 0;
         if (can_defer) {
             gr_deferred_write_ = true;
             return;
         }
-        q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, n, st_);
+        if (steer) q4_gr_write_cvec(r_, fo_, gr_inj_ffn_, n_embd_, hc_, n, il, st_);
+        else q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, n, st_);
     }
 #endif
     dbg("l_last", il, r_, hc_dim_);
