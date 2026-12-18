@@ -2111,8 +2111,16 @@ void Qwen4::ple_dequant_fast(float* dst, int n) {
                            ple_head_dim_);
         }
     };
-    if (nt > 1 && workers_) workers_->run(nt, worker);
-    else worker(0);
+    if (nt > 1) {
+        // SHALE_T4_P1: 专用线程把 NVMe 队列深度顶到 nt(Workers 池只有 8 线程,QD 不够;IO 受阻线程不占核)
+        std::vector<std::thread> th;
+        th.reserve((size_t) nt - 1);
+        for (int w = 1; w < nt; ++w) th.emplace_back(worker, w);
+        worker(0);
+        for (auto& t : th) t.join();
+    } else {
+        worker(0);
+    }
 }
 
 void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal) {
@@ -2190,7 +2198,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         float* dst = h_ple_emb_;
         const size_t bytes = (size_t) n * (size_t) ple_dim_ * sizeof(float);
         const Clock::time_point bg_t0 = Clock::now();
-        ple_aside_.start([this, tokens, n, pos0, bound0, dst, bytes, bg_t0] {
+        ple_bg_fn_ = [this, tokens, n, pos0, bound0, dst, bytes, bg_t0] {
             ple_hash_noring(tokens, n, pos0, bound0);
             const Clock::time_point hash_done = Clock::now();
             ple_dequant_fast(dst, n);
@@ -2210,7 +2218,8 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
                              std::chrono::duration<double, std::milli>(dq_done - hash_done).count(), ms_since(dq_done),
                              total_ms);
             }
-        });
+        };
+        ple_aside_.start(ple_bg_fn_);
         (void) ple_t1;
         return;
     }

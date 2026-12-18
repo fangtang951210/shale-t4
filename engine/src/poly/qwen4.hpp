@@ -366,6 +366,7 @@ private:
     std::vector<std::pair<uint64_t, uint32_t>> ple_ro_;   ///< (文件偏移, 行内下标),按偏移排序去重
     Aside ple_aside_;                        ///< begin_step 后台:hash+反量化+H2D,Layer 0 与之重叠
     std::atomic<bool> ple_bg_{false};        ///< 后台任务在飞;ple()/下次 prepare_ple 进场先 finish()
+    std::function<void()> ple_bg_fn_;        ///< Aside 只存函数指针:任务体存这里,活到下次 finish() 为止
 
     bool gr_deferred_write_ = false;
     bool gr_deferred_moe_persistent_ = false;
