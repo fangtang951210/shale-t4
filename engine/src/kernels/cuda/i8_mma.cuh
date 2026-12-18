@@ -2364,6 +2364,10 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
     // The raw stage: whole stages, no piece before the matrices' start, rows of whole pieces for a type read so; and as
     // many blocks a multiprocessor as without it (its shared memory took Qwen3.6's experts, 64 rows of activations, from
     // two blocks to one: 6% slower).  (The blocks a multiprocessor by shared memory, 1 KB of it the system's a block.)
+    // SHALE_T4_P2:MoE 的 IQ4_XS(SoA=0)要 FP16 输出而 tile 是 NJ=8(>64 行)时没有 0 溢出的实例,整次让给调用方回退
+    if constexpr (T == 23 && SOA_MODE == 0) {
+        if (out_f16 && n_mats > 1 && nj == 8) return false;
+    }
     static const bool raw_on = [] { const char* v = std::getenv("STRATA_I8M_RAW"); return v == nullptr || v[0] != '0'; }();
     static const bool pf_sm75_compact = [] {
         const char* v = std::getenv("STRATA_PF_SM75_COMPACT");
@@ -2422,6 +2426,15 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
             }
         } else if constexpr (kK128DenseK) {
             if (!out_f16 && nj == 8 && (k128 & 1) && launch_k128_with_tasks(std::integral_constant<int, 8>{}, std::false_type{}, std::false_type{})) return true;
+            // SHALE_T4_P2 步骤2.2(3):MoE 的 IQ4_XS(T=23,SoA=0)开 FP16 输出的 k128(UD-IQ4_XS 的 gate/up 全是它)。
+            // 与上面 kK128MoeK 的 f16 分支同一套 launch_moe_k128;稠密(n_mats == 1)保持原样。
+            if constexpr (T == 23) {
+                // (NJ=8 的 f16 实例 REG=128、STACK=8 溢出,不出;nj == 8 在本函数开头就回退给调用方)
+                if (out_f16 && n_mats > 1) {
+                    if (nj == 4 && launch_moe_k128(std::integral_constant<int, 4>{}, std::false_type{})) return true;
+                    if (nj == 2 && launch_moe_k128(std::integral_constant<int, 2>{}, std::false_type{})) return true;
+                }
+            }
         } else if constexpr (kK128Q8) {
             if (!out_f16 && nj == 8 && (k128 & 8) && n_mats == 1 && n_out <= 512 && max_rows >= 256) {
                 if (launch_k128_with_tasks(std::integral_constant<int, 4>{}, std::false_type{}, std::false_type{})) return true;

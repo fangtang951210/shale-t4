@@ -3456,6 +3456,70 @@ void Engine::fill_expert_cache() {
     std::sort(taken.begin(), taken.end(),
               [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
 #if !defined(STRATA_GPU_METAL)
+    // SHALE_T4_P2 步骤2.2(1):Tile-Local SoA 只在「整层驻留」的层上开(换入/扩容/补槽路径都会就地重打包),
+    // 而半驻留时按热度散取专家,没有一层是整的,SoA 全模型被关,驻留的热专家也走慢版 i8m_kernel。
+    // 这里改为:最热的若干层整层放进 arena(最多占 STRATA_T4_SOA_LAYERS 比例,默认 0.75),余量照旧按热度
+    // 放其它层的热专家。层的优先级 = 它已被选中专家的价值和。=0 回到旧取法。
+    int t4_soa_whole_layers = 0;
+    {
+        static const double frac = [] {
+            const char* v = std::getenv("STRATA_T4_SOA_LAYERS");
+            const double f = v != nullptr && v[0] != '\0' ? std::atof(v) : 0.75;
+            return f < 0.0 ? 0.0 : (f > 1.0 ? 1.0 : f);
+        }();
+        const bool soa_possible =
+            frac > 0.0 && taken.size() != cands.size() && (!split_ || tp2()) && n_expert_ > 0 &&
+            (kernels::iq3_soa_enabled() || kernels::iq2_soa_enabled() || kernels::kq_soa_enabled());
+        if (soa_possible) {
+            std::vector<size_t> by_value(cands.size());   // cands 的下标,按价值降序
+            for (size_t i = 0; i < by_value.size(); ++i) by_value[i] = i;
+            std::stable_sort(by_value.begin(), by_value.end(),
+                             [&](size_t a, size_t b) { return cands[a].value > cands[b].value; });
+            const size_t nl = layers_.size();
+            std::vector<double> heat(nl, 0.0), whole_bytes(nl, 0.0);
+            std::vector<int> n_in_cands(nl, 0);
+            for (const Cand& c : taken) heat[(size_t) c.il] += c.value;
+            for (const Cand& c : cands) {
+                if (c.il < 0 || (size_t) c.il >= nl) continue;
+                whole_bytes[(size_t) c.il] += (double) c.bytes;
+                ++n_in_cands[(size_t) c.il];
+            }
+            std::vector<int> order;
+            for (const Layer& L : layers_)
+                if (L.moe) order.push_back((int) (&L - layers_.data()));
+            std::stable_sort(order.begin(), order.end(),
+                             [&](int a, int b) { return heat[(size_t) a] > heat[(size_t) b]; });
+            const size_t whole_budget = (size_t) ((double) arena * frac);
+            size_t room_w = whole_budget;
+            std::vector<char> in_whole(nl, 0);
+            for (int il : order) {
+                if (n_in_cands[(size_t) il] != n_expert_) continue;   // 有专家放不进任何槽位:这层整不了
+                const size_t b = (size_t) whole_bytes[(size_t) il];
+                if (b > room_w) continue;
+                room_w -= b;
+                in_whole[(size_t) il] = 1;
+                ++t4_soa_whole_layers;
+            }
+            std::vector<char> chosen(cands.size(), 0);
+            size_t used = whole_budget - room_w;
+            if (t4_soa_whole_layers > 0) {
+                for (size_t i = 0; i < cands.size(); ++i)
+                    if (in_whole[(size_t) cands[i].il]) chosen[i] = 1;
+                for (const size_t ci : by_value) {   // 余量:原取法(按价值)
+                    const Cand& c = cands[ci];
+                    if (chosen[ci]) continue;
+                    if (in_whole[(size_t) c.il] || c.bytes > arena - used) continue;
+                    used += c.bytes;
+                    chosen[ci] = 1;
+                }
+                taken.clear();
+                for (size_t i = 0; i < cands.size(); ++i)
+                    if (chosen[i]) taken.push_back(cands[i]);
+                std::sort(taken.begin(), taken.end(),
+                          [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
+            }
+        }
+    }
     // A layer's experts on the card leave the working set once they are uploaded, as the dense weights do
     // (upload_as()): the CPU does not read them, and all of them held were most of the load's peak.
     int at_il = -1;
@@ -3470,7 +3534,8 @@ void Engine::fill_expert_cache() {
     for (Layer& L : layers_) { L.gu_soa = false; L.d_soa = false; }
     const bool do_iq3_soa =
 #if !defined(STRATA_GPU_METAL)
-        (kernels::iq3_soa_enabled() || kernels::iq2_soa_enabled() || kernels::kq_soa_enabled()) && (!split_ || tp2()) && taken.size() == cands.size() &&
+        (kernels::iq3_soa_enabled() || kernels::iq2_soa_enabled() || kernels::kq_soa_enabled()) && (!split_ || tp2()) &&
+        (taken.size() == cands.size() || t4_soa_whole_layers > 0) &&
         kernels::iq3_soa_dims_supported(n_embd_, n_ff_exp_);
 #else
         false;
@@ -10418,11 +10483,18 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             if (soa == 1 || soa == 2) return ty == 11 || ty == 12 || ty == 13 || ty == 16 || ty == 17 || ty == 18 || ty == 21 || ty == 22;
             if (soa == 0) {
                 if (ty == 29) return true;
-                if ((k128_mask_eng & 64) && (ty == 11 || ty == 12 || ty == 13)) return true;
+                // SHALE_T4_P2: bit 6 同时放行 IQ4_XS(23) —— UD-IQ4_XS 的 gate/up 是它,k128 内核早有其 SoA=0 实例
+                if ((k128_mask_eng & 64) && (ty == 11 || ty == 12 || ty == 13 || ty == 23)) return true;
             }
             return false;
         };
-        const bool gu_f16 = (m14 & 2) && n_cpu == 0 && n_round == 0 && !guard && !opt_.dump &&
+        // SHALE_T4_P2 步骤2.2(2):gu_f16 不再要求 n_round == 0。驻留专家的 gu_ 行是 [0, rc),f16 尾声
+        // (swiglu_clamp_i8_rows_f16)只吃这 rc 行;staging 轮次写 gu_ + r0*ff2(r0 >= rc)走 f32 尾声,互不相扰。
+        static const bool gu_f16_any_round = [] {   // STRATA_T4_GU_F16_ROUND=0: 退回旧的 n_round == 0 限制
+            const char* v = std::getenv("STRATA_T4_GU_F16_ROUND");
+            return !(v != nullptr && v[0] == '0');
+        }();
+        const bool gu_f16 = (m14 & 2) && n_cpu == 0 && (gu_f16_any_round || n_round == 0) && !guard && !opt_.dump &&
                             fused && !L.mixed() && rc > 0 && k128_moe_ok(gt, gu_soa_mode, n_embd_);
         const bool dx_f16 = (m14 & 1) && n_cpu == 0 && n_round == 0 && !guard && !opt_.dump &&
                             n >= 16 && (n_embd_ % 4) == 0 && rc > 0 && k128_moe_ok(dt, d_soa_mode, ff);
