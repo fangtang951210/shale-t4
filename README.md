@@ -39,7 +39,7 @@ up to 32K context without a speed cliff. Web UI and OpenAI-compatible API includ
 | SM count | **40** (T4G: 40 of 48; the missing 8 are fuse-disabled, see §3.1) | 68 – 92 per card, two cards |
 | VRAM | **16 GB** (15,360 MiB with ECC on) | 22 GB × 2 |
 | Power | **70 W**, slot power only, hit continuously during prefill | 250 W |
-| Experts | **UD 6,756 / 10,240 · IQ3 9,632 / 10,496 resident**, the rest paged from SSD | 10,240 / 10,240 resident |
+| Experts | **UD 6,756 / 10,240 · IQ3 9,632 / 10,496 resident in VRAM**, the rest in pinned host RAM | 10,240 / 10,240 resident |
 | Context | 32K measured, `--max-context 131072` | up to 1M in VRAM |
 
 Two consequences drive every optimisation below:
@@ -134,7 +134,7 @@ sudo nvidia-smi -e 0     # off; needs a reboot. Restore with: sudo nvidia-smi -e
 |---|---|---|
 | Usable VRAM | 15,360 MiB | **16,384 MiB** |
 | Effective memory bandwidth | baseline | **+6 – 10 %** |
-| Resident experts | fewer | **+586 – 828 more MoE experts** (IQ3 residency ≈ 99.8 %) |
+| Resident experts | UD 6,170 / IQ3 8,804 | **UD 6,756 (+586) / IQ3 9,632 (+828)** — runtime VRAM expert hit rate **95.7% (UD) / 99.7%–99.8% (IQ3)** |
 
 You lose memory error correction: fine for single-node inference, keep ECC on for long training runs.
 **All numbers in this README were measured with ECC off.** On a half-resident MoE, 1 GiB is not a luxury — it is
