@@ -2287,6 +2287,20 @@ int serve(Session& ss) {
 }
 
 // The n most likely next tokens with their probabilities, to hold against another engine's on the same prompt.
+static int tf_tail = 0;   // SHALE_T4_P2: --tf-tail N,teacher forcing 打分(once())
+
+void print_top(const float* logits, int n_vocab, int n);
+// SHALE_T4_P2: teacher forcing 用:top-k 之外再给出真实下一词元 tgt 的概率(算 PPL 用)
+static void print_top_tf(const float* logits, int n_vocab, int n, int tgt) {
+    print_top(logits, n_vocab, n);
+    if (tgt < 0 || tgt >= n_vocab) return;
+    float top = logits[0];
+    for (int i = 1; i < n_vocab; ++i) top = std::max(top, logits[i]);
+    double sum = 0.0;
+    for (int i = 0; i < n_vocab; ++i) sum += std::exp((double) (logits[i] - top));
+    std::fprintf(stderr, "tgt %d:%.9g\n", tgt, std::exp((double) (logits[tgt] - top)) / sum);
+}
+
 void print_top(const float* logits, int n_vocab, int n) {
     std::vector<int> order((size_t) n_vocab);
     for (int i = 0; i < n_vocab; ++i) order[(size_t) i] = i;
@@ -2307,6 +2321,31 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
     std::atomic<bool> stop{false};
     std::string out;
     ss.reads_logits = top_probs > 0;
+    // SHALE_T4_P2: --tf-tail N:teacher forcing 打分。提示词先整段读入到倒数第 N+1 个词元,再把最后 N 个词元
+    // 逐个喂进去,每个位置打印一行 tfx(top-k 分布,预测下一个词元)。两份构建/两种配置因此在同一上下文上比分布,
+    // KLD 不受贪心生成分叉影响(bench/check_precision.py --tf)。
+    if (tf_tail > 0) {
+        const int64_t total = (int64_t) ids.size();
+        if (top_probs <= 0 || total < (int64_t) tf_tail + 2) {
+            std::fprintf(stderr, "strata-poly: --tf-tail needs --top-probs K and a prompt of at least N+2 tokens\n");
+            return 2;
+        }
+        const int64_t n0 = total - 1 - tf_tail;
+        const auto t0 = std::chrono::steady_clock::now();
+        ss.engine.read(ids.data(), (int) n0, nullptr, 0, nullptr, nullptr, 0);
+        const auto t1 = std::chrono::steady_clock::now();
+        for (int64_t i = n0; i + 1 < total; ++i) {
+            ss.engine.eval(&ids[(size_t) i], 1, true);
+            std::fprintf(stderr, "tfx %lld", (long long) i);
+            print_top_tf(ss.engine.logits(), ss.engine.n_vocab(), top_probs, (int) ids[(size_t) i + 1]);
+        }
+        const auto t2 = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "tf n0=%lld read %.1f tok/s; tf_positions=%lld decode %.2f tok/s\n", (long long) n0,
+                     1000.0 * (double) n0 / std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                     (long long) tf_tail,
+                     1000.0 * (double) tf_tail / std::chrono::duration<double, std::milli>(t2 - t1).count());
+        return 0;
+    }
     const Session::Result r = ss.generate(
         ids, pictures, pad, -1, max_new, s, stop,
         [&](int32_t t) {
@@ -2605,6 +2644,8 @@ void usage() {
                  "  --image-pad ID         the token whose runs in --tokens are the pictures' places, a token a row\n"
                  "  --dump-layers          print a checksum of every layer's stages to stderr\n"
                  "  --top-probs N          with --tokens: print the N most likely ids of every step to stderr\n"
+                 "  --tf-tail N           teacher forcing: read the prompt short of its last N tokens, then feed those one by one\n"
+                 "                         and print a tfx top-k line (as --top-probs) for each; no tokens are generated\n"
                  "  --follow ID,ID,...     with --tokens: write these tokens in place of the ones picked, for\n"
                  "                         --top-probs of the same answer under other settings (--tokens, --follow\n"
                  "                         and --eos-ids also take @FILE: the list in that file)\n"
@@ -2848,6 +2889,7 @@ int main(int argc, char** argv) {
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
         else if (a == "--top-probs") top_probs = std::atoi(val());
+        else if (a == "--tf-tail") tf_tail = std::atoi(val());
         else if (a == "--max-new") max_new = std::atoll(val());
         else if (a == "--temperature") s.temperature = std::strtof(val(), nullptr);
         else if (a == "--top-k") s.top_k = std::atoi(val());
