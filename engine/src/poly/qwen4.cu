@@ -11050,15 +11050,9 @@ void q4_qsa_dec_cache_lookup_fill(int32_t* sel_ids, const int32_t* sel_count, in
         (long long) pos, at, std::max(16, hot_margin), ring,
         dec_tags, dec_rr, n_sets, ways, layer_slot_base,
         miss_blk, miss_slot, miss_cap, d_n_miss);
-    // SHALE_T4_P2 步骤2.4(2):原写死 68(2080 Ti 的 SM 数);按卡的 multiProcessorCount 起(T4 为 40)
-    static int t4_sms = 0;
-    if (t4_sms <= 0) {
-        int dev = 0, nsm = 0;
-        t4_sms = 68;
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && nsm > 0)
-            t4_sms = nsm;
-    }
-    q4_qsa_dec_cache_fill_kernel<<<(unsigned) t4_sms, 256, 0, cs(stream)>>>(
+    // SHALE_T4_P2 步骤2.4(2) 注:这里的 68 是按 2080 Ti 的 SM 数写死的,实测在 T4(40 SM)上改成 40 让
+    // UD-IQ4_XS 解码从 ~48 掉到 ~43 tok/s(更多块在读 UVA 主机内存时并发更高),保持 68 不动。
+    q4_qsa_dec_cache_fill_kernel<<<68, 256, 0, cs(stream)>>>(
         d_n_miss, miss_blk, miss_slot,
         h_kc, h_ks, h_vc, h_vs, dst_kc, dst_ks, dst_vc, dst_vs,
         kv_stride, sc_stride, v_cs, v_ss, idx_block);
