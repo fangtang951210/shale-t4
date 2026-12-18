@@ -1070,8 +1070,15 @@ void Qwen4::alloc_caches() {
                             B.idx_block > 0 && (ring & (ring - 1)) == 0 && ring > qsa_dense_limit(B.idx_block) &&
                             ([] {
                                 const char* v = std::getenv("STRATA_UVA_QSA");
+                                if (v != nullptr && v[0] == '2')
+                                    return true;   // SHALE_T4_P1: =2 强制启用(环回绕路径在 v0.8 有非法访问,自担风险)
                                 return !(v != nullptr && (v[0] == '0' || v[0] == 'n' || v[0] == 'N'));
-                            })();
+                            })() &&
+                            // SHALE_T4_P1 修复(IQ3 8K 崩溃):会话跨过 ring(kv-resident)就会走 v0.8 UVA 热/冷环的
+                            // 回绕路径,q4_qsa_attend 在 sm_75 上触发 illegal memory access(8K 必崩,2K/4K 不触发)。
+                            // 不回绕的配置(max_context <= ring)保留;其余回退到经验证的热/冷路径。T4 预设里
+                            // kv-resident=8192、max-context=131072,故默认关;实测关掉后 8K 读入 1252 tok/s 反而更快。
+                            opt_.max_context <= ring;
 #else
                             false;
 #endif

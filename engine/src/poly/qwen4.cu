@@ -4,6 +4,7 @@
 // Pure CUDA/HIP C++ (no CUDA-only inline PTX) so CUDA and wave32 HIP build identically.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "qwen4_kernels.hpp"
+#include "kstat.hpp"
 #include "fattn_q8_sm75.hpp"
 #include "fdec_int8tc_sm75.hpp"
 #include "strata/kernels/dense_soa_sm75.hpp"
@@ -6296,6 +6297,8 @@ static bool q4_decode_v02_sm75_on() {
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
                       int n_embd, int hc, int rows, float eps, void* stream, void* i8m_xq) {
     if (rows <= 0) return;
+    STRATA_KSTAT("kstat gr_norm n_embd=%d hc=%d rows=%d xq=%d i8m=%d\n", n_embd, hc, rows, (int) (xq != nullptr),
+                 (int) (i8m_xq != nullptr));
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_norm_quant: quantized path requires n_embd % 32 == 0");
     if (xq) {
@@ -7167,6 +7170,9 @@ void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, voi
                            int n_embd, int hc, int rows, void* stream, void* mixed_i8m, bool vec4_sm75,
                            bool xn_is_f16, void* mixed_f16, bool write_f32, bool gate_is_f16) {
     if (rows <= 0) return;
+    STRATA_KSTAT("kstat gr_gate_mean n_embd=%d hc=%d rows=%d i8m=%d xn_f16=%d gate_f16=%d f16out=%d w32=%d\n",
+                 n_embd, hc, rows, (int) (mixed_i8m != nullptr), (int) xn_is_f16, (int) gate_is_f16,
+                 (int) (mixed_f16 != nullptr), (int) write_f32);
     if (mixed_xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_gate_mean_quant: quantized path requires n_embd % 32 == 0");
     if (mixed_xq) {

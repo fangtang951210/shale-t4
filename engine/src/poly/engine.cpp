@@ -1,6 +1,7 @@
 // src/poly/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
+#include "kstat.hpp"
 #include "basinkv.hpp"
 #include "device_pick.hpp"
 #include "stage_copy.hpp"
@@ -2352,6 +2353,13 @@ void Engine::shrink_cache(size_t bytes) {
     staged_il_ = -1;
     ring_il_ = -1;
     slots_moved();
+    // SHALE_T4_P1 修复(IQ3 8K 崩溃):已录的 CUDA 图把专家槽位/arena 的旧指针烧进了内核参数,
+    // 槽位搬移 + vmm_unmap 后重放就是 illegal memory access(VRAM pressure guard -> "router:" 即其浮出点)。
+    // 弃录全部(step 图、层图、尾部图、架构图);下一次调用照常重录。st_ 已同步,没有在飞的重放。
+    ++rec_call_;   // 让 drop_recordings() 连本 call 的 recording 一起弃
+    drop_recordings();
+    trim_step_graphs(0, true);
+    clear_arch_graphs();
 }
 
 float* Engine::fbuf(size_t n) {
@@ -9121,9 +9129,14 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         const bool dma = stream == up_;
         GatherPiece* q = dma ? nullptr : gather_slot();
         int k = 0;
+        size_t gather_bytes = 0;   // SHALE_T4_P1: gather_pieces 的字节总量(kstat)
         const auto piece = [&](const void* src, void* dst, size_t n) {
-            if (!dma && (((uintptr_t) src | (uintptr_t) dst) % 16) == 0 && n % 16 == 0) q[k++] = {src, dst, n, 0};
-            else ck(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, cs(stream)), "expert staging");
+            if (!dma && (((uintptr_t) src | (uintptr_t) dst) % 16) == 0 && n % 16 == 0) {
+                q[k++] = {src, dst, n, 0};
+                gather_bytes += n;
+            } else {
+                ck(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, cs(stream)), "expert staging");
+            }
         };
         stage_rest_.clear();
         for (int j = 0; j < m; ++j) {
@@ -9136,6 +9149,8 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
             piece(src + L.gu2(), sb + down_at + (size_t) j * L.d_bytes, L.d_bytes);
         }
         if (!dma) {
+            STRATA_KSTAT("kstat gather il=%d m=%d pieces=%d bytes=%zu\n", (int) (&L - layers_.data()), m, k,
+                         gather_bytes);
             gather_pieces(q, k, stream);
             ck(cudaGetLastError(), "expert staging");
             ck(cudaEventRecord((cudaEvent_t) gather_ev_[gather_at_], cs(stream)), "expert staging");
@@ -10416,10 +10431,14 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         const int d_soa_eff  = dx_f16 ? (d_soa_mode  | 8) : d_soa_mode;
         if (by_at) {
             each_class_at([&](int g0, int m, int most) {
+                STRATA_KSTAT("kstat mul il=%d kind=cached_at gt=%d soa=%d gu_f16=%d M=%d N=%d K=%d m=%d most=%d\n",
+                             il, gt, gu_soa_eff, (int) gu_f16, q_rows, gu_rows, n_embd_, m, most);
                 mul_at(slot0, g0, gt, gu_rows, n_embd_, m, mq_, iota_, q_rows, most, gu_, ff2, tok_of, gu_soa_eff);
             });
         } else {
             for (const Run& r : runs_) {
+                STRATA_KSTAT("kstat mul il=%d kind=cached gt=%d soa=%d gu_f16=%d M=%d N=%d K=%d m=%d most=%d\n", il,
+                             gt, gu_soa_eff, (int) gu_f16, q_rows, gu_rows, n_embd_, r.m, r.most);
                 mmq_->mul(slot_of(r.j), gt, gu_rows, n_embd_, L.slot_bytes, r.m, mq_, d_cb + (size_t) r.c * cb_row + r.j,
                           iota_, q_rows, r.most, gu_, ff2, st_, tok_of, gu_soa_eff);
                 up_mul(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most);
@@ -10526,6 +10545,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             };
             each_class([&](int k, int top) {
                 const int32_t* b = n_tile == 1 ? d_bounds + g0 : d_tb + (size_t) k * tile_row + (size_t) (g0 - n_cached + r);
+                STRATA_KSTAT("kstat mul il=%d kind=staged_gu gt=%d soa=0 gu_f16=0 M=%d N=%d K=%d m=%d most=%d\n", il,
+                             gt, q_rows, gu_rows, n_embd_, m, top);
                 mmq_->mul(sb, gt, gu_rows, n_embd_, step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of);
                 up_mul(sb, step, m, b, top);
             });
@@ -10556,6 +10577,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             each_class([&](int k, int top) {
                 const int32_t* b = (n_tile == 1 ? d_rel + (g0 - n_cached + r)
                                                 : d_tb + (size_t) (n_tile + k) * tile_row + (size_t) (g0 - n_cached + r));
+                STRATA_KSTAT("kstat mul il=%d kind=staged_d dt=%d soa=%d dx_f16=%d M=%d N=%d K=%d m=%d most=%d\n", il,
+                             dt, d_soa_eff, (int) dx_f16, rows, n_embd_, ff, m, top);
                 mmq_->mul(sb + down_at, dt, n_embd_, ff, L.d_bytes, m, mq2_, b, d_place + r0, rows, top, dx_, n_embd_,
                           st_);
             });

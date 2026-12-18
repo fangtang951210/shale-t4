@@ -2,6 +2,7 @@
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/poly/kernels.hpp"
+#include "kstat.hpp"
 #include "bell.cuh"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -8376,6 +8377,8 @@ bool gemm_bf16_f16tc_sm75(void* blas, const uint16_t* w_bf16, const float* x_f32
 #else
     if (!blas || !w_bf16 || !x_f32 || !y_f32 || !w_f16_buf || !x_f16_buf) return false;
     if (rows < 256 || n_out < 16 || (n_in & 7) != 0 || (n_out & 3) != 0) return false;
+    STRATA_KSTAT("kstat gemmbf16tc M=%d N=%d K=%d f16out=%d xcached=%d\n", rows, n_out, n_in, (int) y_is_f16,
+                 (int) x_cached);
     const size_t w_elems = (size_t) n_in * (size_t) n_out;
     const size_t x_elems = (size_t) rows * (size_t) n_in;
 
@@ -8407,6 +8410,8 @@ bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32,
 #else
     if (!blas || !w_f16_buf || !x_f32 || !y_f32 || !x_f16_buf) return false;
     if (rows < 256 || n_out < 16 || (n_in & 7) != 0 || (n_out & 7) != 0) return false;
+    STRATA_KSTAT("kstat gemm16tc M=%d N=%d K=%d f16out=%d xcached=%d\n", rows, n_out, n_in, (int) y_is_f16,
+                 (int) x_cached);
     const cublasHandle_t h = (cublasHandle_t) blas;
     cudaStream_t stream = nullptr;
     blas_ck(cublasGetStream(h, &stream), "cublasGetStream");
