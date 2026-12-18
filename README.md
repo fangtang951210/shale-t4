@@ -1,5 +1,13 @@
 # Shale (v0.8)
 
+> [!IMPORTANT]
+> **Shale-T4 — NVIDIA Tesla T4 / T4G 16 GiB fork.** This repo is a fork of [2954-ly/shale](https://github.com/2954-ly/shale) v0.8.0
+> tuned for a **single 16 GiB Turing `sm_75` card at 70 W** running **Qwen4-35B-A3B** (GSQ-RCO IQ3_XXS / UD-IQ4_XS):
+> **up to 1,938 tok/s prefill** (1,913 at 32K context) and **118 tok/s decode**, with a one-command Web UI / OpenAI-compatible server.
+> Start here: **[README-T4.md](./README-T4.md)** (中文 / English) · build & launch scripts in [`scripts/t4/`](./scripts/t4) ·
+> T4G unlock patch in [`extras/t4g-gpu-unlock/`](./extras/t4g-gpu-unlock) (GPL-2.0-only). Code lives on branch `t4-prefill-opt`.
+> Everything below this box is the unmodified upstream README.
+
 **High-efficiency LLM inference engine pushing legacy & budget NVIDIA GPUs to their silicon limits — engineered at the register & SASS level for NVIDIA Turing (`sm_75`), now scaling cleanly across Dual-GPU NVLink Tensor Parallelism (`--tp 2`).**
 
 > **Upstream Attribution & License**: **Shale** is a downstream fork of **[PolyStrata](https://github.com/simplexai-labs/PolyStrata)** (by VecSzn and the PolyStrata contributors) and **[Strata](https://github.com/Niko1221/Strata)** (by Niko1221 and the Strata contributors). Full upstream Git commit history and the original MIT [`LICENSE`](./LICENSE) are preserved intact.

@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# NVIDIA T4G (10de:1eb4) support for Zagitta/gpu-unlock
+# Base:    https://github.com/Zagitta/gpu-unlock commit 326ba8f (the PR #294 Turing unlock revision)
+# License: gpu-unlock is GPL-2.0-only. This patch is a derivative of that code and carries the same
+#          license. It is kept in extras/ and is NOT part of the MIT-licensed shale-t4 engine code.
+# Apply:   cd gpu-unlock && git apply /path/to/t4g-1eb4-flr-bypass.patch && make   (see README.md next to it)
+#
+# 1. recipes.c    : register device id 0x1eb4 as a TU104 card (NVIDIA T4G)
+# 2. unlock_610.c : Turing cards already run the "flr_skipped" stage, so do not require the
+#                   PCIe Function Level Reset capability for the turing_layout family. The T4G does not
+#                   advertise PCI_EXP_DEVCAP_FLR, which made the stock patch fail with error=-95 (EOPNOTSUPP).
+#
+diff --git a/kernel/gpu_unlock/recipes.c b/kernel/gpu_unlock/recipes.c
+index 0b9122e..88e974b 100644
+--- a/kernel/gpu_unlock/recipes.c
++++ b/kernel/gpu_unlock/recipes.c
+@@ -399,7 +399,7 @@ static const struct gu_card cards[] = {
+ 
+ 	/* TU104: RTX 2080 SUPER, RTX 2070 SUPER, RTX 2080, RTX 2070 */
+ 	TU104(0x1e81), TU104(0x1e82), TU104(0x1e84), TU104(0x1e87),
+-	TU104(0x1e89), TU104(0x1ec2), TU104(0x1ec7),
++	TU104(0x1e89), TU104(0x1ec2), TU104(0x1ec7), TU104(0x1eb4), /* NVIDIA T4G */
+ 
+ 	/* TU106: RTX 2070, RTX 2060 SUPER, RTX 2060 */
+ 	TU106(0x1f02), TU106(0x1f03), TU106(0x1f06), TU106(0x1f07),
+diff --git a/kernel/gpu_unlock/unlock_610.c b/kernel/gpu_unlock/unlock_610.c
+index eb5faac..7dfdb79 100644
+--- a/kernel/gpu_unlock/unlock_610.c
++++ b/kernel/gpu_unlock/unlock_610.c
+@@ -655,10 +655,11 @@ static int unlock_transaction_claim(struct unlock_transaction_work *work)
+ 	     (diag_pci_word(work, false, work->pdev->pm_cap + PCI_PM_CTRL, &pmcsr) ||
+ 	      !gpu_unlock_pmcsr_d0(pmcsr))))
+ 		return GU_RESULT(-EOPNOTSUPP);
+-	if ((work->pdev->dev_flags & PCI_DEV_FLAGS_NO_FLR_RESET) ||
+-	    !pci_is_pcie(work->pdev) ||
++	if (!pci_is_pcie(work->pdev) ||
+ 	    diag_pci_dword(work, true, PCI_EXP_DEVCAP, &cap) ||
+-	    !(cap & PCI_EXP_DEVCAP_FLR))
++	    (!work->card->family->turing_layout &&
++	     ((work->pdev->dev_flags & PCI_DEV_FLAGS_NO_FLR_RESET) ||
++	      !(cap & PCI_EXP_DEVCAP_FLR))))
+ 		return GU_RESULT(-EOPNOTSUPP);
+ 	if (diag_pci_word(work, false, PCI_COMMAND, &command) || command == 0xffff)
+ 		return GU_RESULT(-ENODEV);
