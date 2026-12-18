@@ -16,7 +16,10 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <deque>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::poly {
@@ -266,7 +269,11 @@ private:
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
     // SHALE_T4_P1 FAST_PLE: 单序列 hash+ring(可后台),以及 pread 池反量化(位级等价,无 mmap 缺页放大)
     void ple_hash_noring(const int32_t* tokens, int n, int64_t pos, int bound);
-    void ple_dequant_fast(float* dst, int n);
+    void ple_dequant_fast(float* dst, int n, int64_t pos = -1);
+    // SHALE_T4_P3 PLE 预取:只把 engram 行的读盘提前(上一 call 的计算期、模型加载期),读到的字节与到时再读相同,
+    // h_ple_emb_ 逐位不变。STRATA_T4_PLE_PREFETCH=0 关。
+    void prefetch_ple(const int32_t* base, int at, int n, int64_t pos_base, bool fresh) override;
+    void ple_prefetch_rows(std::vector<int64_t> rows, int64_t pos, int64_t last);
     void ple(Block& B, int n);
     void gdn(Block& B, int n);
     void attn(Block& B, int il, int64_t pos, int n);
@@ -367,6 +374,30 @@ private:
     Aside ple_aside_;                        ///< begin_step 后台:hash+反量化+H2D,Layer 0 与之重叠
     std::atomic<bool> ple_bg_{false};        ///< 后台任务在飞;ple()/下次 prepare_ple 进场先 finish()
     std::function<void()> ple_bg_fn_;        ///< Aside 只存函数指针:任务体存这里,活到下次 finish() 为止
+    // SHALE_T4_P3 PLE 预取(STRATA_T4_PLE_PREFETCH,默认开;=0 关):行号 -> 原始字节,预取线程在飞时也在往里放(都在
+    // ple_pf_mu_ 下);ple_dequant_fast 用时取走(拷一份,行留在缓存里:后面的 call 还会用到同一行),没取到的行照旧当场
+    // pread。一批 = 一个 call(或加载期提示的整段提示词)要的行,记着它的起始位置:call 开始时它那批(及更早的)线程
+    // 必已收讫。缓存里的行记着「最后一个用到它的 call 从哪儿开始」,那个 call 一开始它就清掉。
+    struct PfBatch {
+        int64_t pos = 0;      ///< 它服务的 call 的起始位置(绝对)
+        bool joined = false;
+        std::vector<int64_t> todo;   ///< 这批要读的行号(升序去重)
+        std::vector<std::thread> th;
+    };
+    struct PfRow {
+        std::vector<uint8_t> bytes;
+        int64_t last = 0;     ///< 最后一个用到它的 call 的起始位置
+    };
+    void ple_pf_join(PfBatch& b);    ///< 收一批的线程
+    static bool ple_trace_on();      ///< STRATA_T4_TRACE=1 或 STRATA_T4_PLE_TRACE=1(后者只打 ple_trace 行)
+    std::mutex ple_pf_mu_;
+    std::unordered_map<uint64_t, PfRow> ple_pf_;
+    std::deque<PfBatch> ple_pf_q_;   ///< 按发出顺序,还没收线程的批(收了的即从队头移走;deque:在飞线程引用着批内数组)
+    bool ple_pf_scan_ = false;        ///< 发过新批之后置位:下一次 dequant 扫一遍缓存、清用完的行
+    bool ple_pf_hinted_ = false;      ///< 加载期的提示批还在缓存里(下一次 read 的头一批不清它)
+    std::vector<std::vector<uint8_t>> ple_pf_have_;   ///< dequant 期间:从 ple_pf_ 拷出来的行放这里(函数末清空)
+    std::atomic<int64_t> ple_pf_reads_{0}, ple_pf_hits_{0}, ple_pf_miss_{0};   ///< 预取读了的行 / 其中用上的 / 到时缺的
+    double ple_pf_join_ms_ = 0.0, ple_pf_take_ms_ = 0.0;   ///< 上一 call 等预取线程 / 从缓存取行的时间(ple_trace 用)
 
     bool gr_deferred_write_ = false;
     bool gr_deferred_moe_persistent_ = false;

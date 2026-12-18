@@ -2958,6 +2958,11 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // SHALE_T4_P3: the prompt is known before the load, so the engine reads its engram rows while the weights load.
+    if (!want_serve) {
+        o.hint = ids.data();
+        o.hint_n = (int) ids.size();
+    }
     std::unique_ptr<Engine> loaded;
     try {
         const Clock::time_point t0 = Clock::now();

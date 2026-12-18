@@ -10428,6 +10428,21 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             g0 = g1;
         }
     };
+    // SHALE_T4_P3 (only with STRATA_T4_KSTAT): the rows and tiles of a launch's experts, to know how full its
+    // tiles are (a tile of a class is 16 * NJ rows; an expert takes ceil(rows / that) of them)
+    const auto kstat_rows = [&](int g0, int m, int most) -> const char* {
+        if (!STRATA_KSTAT_ON()) return "";
+        const int nj = (most <= 16 ? 1 : most <= 32 ? 2 : most <= 64 ? 4 : 8), mt = 16 * nj;
+        int rows = 0, tiles = 0;
+        for (int g = g0; g < g0 + m && g < (int) group_.size(); ++g) {
+            const int r = rows_of(g);
+            rows += r;
+            tiles += (r + mt - 1) / mt;
+        }
+        static thread_local char buf[80];
+        std::snprintf(buf, sizeof buf, " rows=%d tiles=%d mt=%d", rows, tiles, mt);
+        return buf;
+    };
     bool dx_is_f16 = false;
     int holds = -1;   // the round in the buffer when this call is done
     // The card's part.  With the CPU's beside it, the rows of its experts' places are left at nothing.
@@ -10504,8 +10519,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         const int d_soa_eff  = dx_f16 ? (d_soa_mode  | 8) : d_soa_mode;
         if (by_at) {
             each_class_at([&](int g0, int m, int most) {
-                STRATA_KSTAT("kstat mul il=%d kind=cached_at gt=%d soa=%d gu_f16=%d M=%d N=%d K=%d m=%d most=%d\n",
-                             il, gt, gu_soa_eff, (int) gu_f16, q_rows, gu_rows, n_embd_, m, most);
+                STRATA_KSTAT("kstat mul il=%d kind=cached_at gt=%d soa=%d gu_f16=%d M=%d N=%d K=%d m=%d most=%d%s\n",
+                             il, gt, gu_soa_eff, (int) gu_f16, q_rows, gu_rows, n_embd_, m, most, kstat_rows(g0, m, most));
                 mul_at(slot0, g0, gt, gu_rows, n_embd_, m, mq_, iota_, q_rows, most, gu_, ff2, tok_of, gu_soa_eff);
             });
         } else {
@@ -10540,6 +10555,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
         if (by_at) {
             each_class_at([&](int g0, int m, int most) {
+                STRATA_KSTAT("kstat mul il=%d kind=cached_at_down dt=%d soa=%d dx_f16=%d N=%d K=%d m=%d most=%d%s\n", il,
+                             dt, d_soa_eff, (int) dx_f16, n_embd_, ff, m, most, kstat_rows(g0, m, most));
                 mul_at(slot0 + gu2, g0, dt, n_embd_, ff, m, mq2_, d_place, rc, most, dx_, n_embd_, nullptr, d_soa_eff);
             });
         } else {
@@ -10618,8 +10635,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             };
             each_class([&](int k, int top) {
                 const int32_t* b = n_tile == 1 ? d_bounds + g0 : d_tb + (size_t) k * tile_row + (size_t) (g0 - n_cached + r);
-                STRATA_KSTAT("kstat mul il=%d kind=staged_gu gt=%d soa=0 gu_f16=0 M=%d N=%d K=%d m=%d most=%d\n", il,
-                             gt, q_rows, gu_rows, n_embd_, m, top);
+                STRATA_KSTAT("kstat mul il=%d kind=staged_gu gt=%d soa=0 gu_f16=0 M=%d N=%d K=%d m=%d most=%d%s\n", il,
+                             gt, (int) q_rows, (int) gu_rows, n_embd_, m, top, kstat_rows(g0, m, top));
                 mmq_->mul(sb, gt, gu_rows, n_embd_, step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of);
                 up_mul(sb, step, m, b, top);
             });
@@ -10650,8 +10667,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             each_class([&](int k, int top) {
                 const int32_t* b = (n_tile == 1 ? d_rel + (g0 - n_cached + r)
                                                 : d_tb + (size_t) (n_tile + k) * tile_row + (size_t) (g0 - n_cached + r));
-                STRATA_KSTAT("kstat mul il=%d kind=staged_d dt=%d soa=%d dx_f16=%d M=%d N=%d K=%d m=%d most=%d\n", il,
-                             dt, d_soa_eff, (int) dx_f16, rows, n_embd_, ff, m, top);
+                STRATA_KSTAT("kstat mul il=%d kind=staged_d dt=%d soa=%d dx_f16=%d M=%d N=%d K=%d m=%d most=%d%s\n", il,
+                             dt, d_soa_eff, (int) dx_f16, (int) rows, n_embd_, (int) ff, m, top,
+                             kstat_rows(g0, m, top));
                 mmq_->mul(sb + down_at, dt, n_embd_, ff, L.d_bytes, m, mq2_, b, d_place + r0, rows, top, dx_, n_embd_,
                           st_);
             });
@@ -12865,6 +12883,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 pos_ += call.m;
                 stats_.tokens += call.m;
             } else {
+                // SHALE_T4_P3: the call after this one's engram rows are read from the file behind this call's work
+                // (a cold read of 2,047 rows' took 555 ms of an idle card in layer 1 of each call).  Only where the
+                // next call carries on this one's tokens: the same tokens array, right after them.
+                if (c + 1 < n_calls && !opt_.dump) {
+                    const Call& nx = calls_[(size_t) (c + 1)];
+                    if (nx.seq == call.seq && nx.at == call.at + call.m && nx.tok == tokens + nx.at)
+                        prefetch_ple(tokens, nx.at, nx.m, fast_pos0, c == 0);
+                }
                 eval(tokens + call.at, call.m, false);
             }
             if (call.mark >= 0 && marks[call.mark].state && behind_states) {

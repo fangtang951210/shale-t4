@@ -81,6 +81,11 @@ struct Options {
                                   ///< reserve above is then the margin left outside it (needs VMM)
     std::string profile;          ///< expert use counts; orders the expert cache, and save_profile() adds to it
     bool profile_read_only = false;  ///< --expert-profile-read-only: read, never written back (which experts a run caches then depends on the file alone)
+    // SHALE_T4_P3: the tokens of the prompt a run is about to read, where they are known before the load (a command
+    // line's).  The engine may read what they will need from the host's files behind the load (Qwen4's engram rows):
+    // the same bytes the read would have read, so no number changes.  Default: none.
+    const int32_t* hint = nullptr;
+    int hint_n = 0;
     bool gpu_experts = true;
     bool dump = false;            ///< print a checksum of every stage, for comparing against llama.cpp
     // A prompt batch.  More tokens a call and a larger staging buffer read a prompt faster, and both take VRAM
@@ -704,6 +709,14 @@ protected:
     virtual void reset_call() {}
     /// Optional host hook called in run() and step() after r_ (and at_) upload, before any layer or CUDA Graph launch.
     virtual void begin_step(const int32_t* tokens, int n) { (void) tokens; (void) n; }
+    /// SHALE_T4_P3: the call after the one a read is starting: its tokens, that an architecture may read what it
+    /// will need from the host's files behind the card's work on this call (Qwen4's engram rows).  base is the
+    /// read's own tokens from position pos_base; the call's are base[at .. at + n), and the tokens before `at` are
+    /// the context it reaches back to (none before 0).  Nothing is changed by it: a row it did not get is read
+    /// when it is needed, as before.
+    virtual void prefetch_ple(const int32_t* base, int at, int n, int64_t pos_base, bool fresh) {
+        (void) base; (void) at; (void) n; (void) pos_base; (void) fresh;
+    }
     /// Optional hook called by copy_seq() to duplicate any architecture-private per-sequence host state.
     virtual void on_copy_seq(int from, int to) { (void) from; (void) to; }
     /// Optional architecture lifecycle hooks (no-op by default; used by opt-in BasinKV).

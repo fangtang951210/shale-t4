@@ -134,12 +134,15 @@ Qwen4::~Qwen4() {
     basinkv_.reset();
     if (ple_stream_) cudaStreamSynchronize(cs(ple_stream_));
     if (ple_bg_.exchange(false)) ple_aside_.finish();   // SHALE_T4_P1 FAST_PLE: 别留下没落定的后台任务
+    for (PfBatch& b : ple_pf_q_) ple_pf_join(b);   // SHALE_T4_P3: 预取线程也要收干净
     if (ple_fd_ >= 0) {
         ::close(ple_fd_);
         ple_fd_ = -1;
     }
     if (ple_trace_calls_ > 0)
-        std::fprintf(stderr, "ple_trace_total calls=%lld ms=%.1f\n", (long long) ple_trace_calls_, ple_trace_ms_);
+        std::fprintf(stderr, "ple_trace_total calls=%lld ms=%.1f pf_read=%lld pf_hit=%lld pf_miss=%lld\n",
+                     (long long) ple_trace_calls_, ple_trace_ms_, (long long) ple_pf_reads_.load(),
+                     (long long) ple_pf_hits_.load(), (long long) ple_pf_miss_.load());
     if (ev_ple_) cudaEventDestroy((cudaEvent_t) ev_ple_);
     if (ev_ple_used_) cudaEventDestroy((cudaEvent_t) ev_ple_used_);
     if (ple_stream_) cudaStreamDestroy(cs(ple_stream_));
@@ -1272,6 +1275,12 @@ void Qwen4::alloc_caches() {
             }
         }
         start_ple_warmer();
+        // SHALE_T4_P3: 命令行把整段提示词交进来了(Options::hint):它要的 engram 行趁接下来的加载(专家进显存的那几秒)
+        // 先读进来。冷读时第一 call 的那 555 ms 停顿(显卡空着等盘)就此藏到加载后面;读到的是同样的字节。
+        if (opt_.hint && opt_.hint_n > 0) {
+            ple_pf_hinted_ = true;
+            prefetch_ple(opt_.hint, 0, opt_.hint_n, 0, false);
+        }
     }
 
     if (ring > 0) {
@@ -2077,7 +2086,7 @@ void Qwen4::ple_hash_noring(const int32_t* tokens, int n, int64_t pos, int bound
 
 // SHALE_T4_P1 FAST_PLE: 收集 (t,h)->文件偏移,排序去重,多线程 pread 池直读 engram 文件后反量化。
 // 读到的字节与 mmap 路径相同,type_to_floats 相同 -> h_ple_emb_ 逐位一致(0 ULP)。
-void Qwen4::ple_dequant_fast(float* dst, int n) {
+void Qwen4::ple_dequant_fast(float* dst, int n, int64_t pos) {
     const size_t nh = (size_t) ple_n_heads_;
     ple_ro_.clear();
     ple_ro_.reserve((size_t) n * nh);
@@ -2092,7 +2101,55 @@ void Qwen4::ple_dequant_fast(float* dst, int n) {
     const size_t total = ple_ro_.size();
     const size_t row_bytes = ple_row_bytes_;
     const uint64_t base = ple_file_base_;
-    const int nt = std::max(1, std::min(ple_pread_threads_, (int) total));
+    // SHALE_T4_P3: 这一批 call 的行若已预取(prefetch_ple),线程到这里必须都读完了:收线程,把行从缓存里拷出
+    // (行留在缓存里:后面的 call 还会用到同一行)。没取到的行照旧当场读——字节相同,结果逐位不变。
+    const Clock::time_point tj = Clock::now();
+    // 这个 call 的批、以及更早的批(起始位置 <= 它的):线程到这里必须都读完了,收掉。之后的批(再下一个 call 的)不动。
+    for (PfBatch& b : ple_pf_q_)
+        if (!b.joined && b.pos <= pos) {
+            ple_pf_join(b);
+            b.joined = true;
+        }
+    while (!ple_pf_q_.empty() && ple_pf_q_.front().joined) ple_pf_q_.erase(ple_pf_q_.begin());
+    const Clock::time_point tt = Clock::now();
+    int64_t hit = 0;
+    ple_pf_have_.clear();
+    std::vector<const uint8_t*> got(total, nullptr);
+    {
+        std::lock_guard<std::mutex> lock(ple_pf_mu_);
+        const uint8_t* prev_ptr = nullptr;   // 同一偏移出现多次(重复的 n-gram):第一个拷出,后面的沿用它
+        uint64_t prev_off = ~0ull;
+        for (size_t i = 0; i < total; ++i) {
+            const uint64_t off = ple_ro_[i].first;
+            if (prev_ptr != nullptr && off == prev_off) {
+                got[i] = prev_ptr;
+                ++hit;
+                continue;
+            }
+            const auto it = ple_pf_.find(off);
+            prev_off = off;
+            if (it == ple_pf_.end()) {
+                prev_ptr = nullptr;
+                continue;
+            }
+            ple_pf_have_.emplace_back(it->second.bytes);   // 行留在缓存里(后面的 call 还会用到同一行),这里拷一份
+            prev_ptr = ple_pf_have_.back().data();
+            got[i] = prev_ptr;
+            ++hit;
+        }
+        if (ple_pf_scan_) {   // 用完的行清掉(最后一个用到它的 call 比这个 call 早)
+            for (auto it = ple_pf_.begin(); it != ple_pf_.end();)
+                it = it->second.last < pos ? ple_pf_.erase(it) : std::next(it);
+            ple_pf_scan_ = false;
+        }
+    }
+    ple_pf_hits_.fetch_add(hit, std::memory_order_relaxed);
+    if (ple_trace_on()) {
+        ple_pf_join_ms_ = std::chrono::duration<double, std::milli>(tt - tj).count();
+        ple_pf_take_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - tt).count();
+    }
+    // 小批量(解码一步的十几行)不值得一线程一行:两行一线程,QD 小一半、线程少一半,反而更快
+    const int nt = std::max(1, std::min(ple_pread_threads_, (int) ((total + 1) / 2)));
     auto worker = [&](int w) {
         size_t lo = total * (size_t) w / (size_t) nt, hi = total * (size_t) (w + 1) / (size_t) nt;
         // 切片起点若与前一元素同偏移,让给前一片,保证同一行只读一次(切片边界处去重)
@@ -2103,13 +2160,18 @@ void Qwen4::ple_dequant_fast(float* dst, int n) {
         bool have_prev = false;
         for (size_t i = lo; i < hi; ++i) {
             const uint64_t off = ple_ro_[i].first;
+            if (i < got.size() && got[i]) {   // SHALE_T4_P3: 预取到了,不用读
+                type_to_floats(ple_type_, got[i], dst + (size_t) ple_ro_[i].second * (size_t) ple_head_dim_,
+                               ple_head_dim_);
+                continue;
+            }
             if (!have_prev || off != prev_off) {
                 const off_t at = (off_t) (base + off * (uint64_t) row_bytes);
-                size_t got = 0;
-                while (got < row_bytes) {
-                    const ssize_t r = ::pread(ple_fd_, buf.data() + got, row_bytes - got, at + (off_t) got);
+                size_t done = 0;
+                while (done < row_bytes) {
+                    const ssize_t r = ::pread(ple_fd_, buf.data() + done, row_bytes - done, at + (off_t) done);
                     if (r <= 0) throw std::runtime_error("FAST_PLE: pread of the engram table failed");
-                    got += (size_t) r;
+                    done += (size_t) r;
                 }
                 prev_off = off;
                 have_prev = true;
@@ -2128,15 +2190,135 @@ void Qwen4::ple_dequant_fast(float* dst, int n) {
     } else {
         worker(0);
     }
+    ple_pf_have_.clear();
+    if (ple_trace_on()) ple_pf_miss_.fetch_add((int64_t) total - hit, std::memory_order_relaxed);
+}
+
+bool Qwen4::ple_trace_on() {
+    static const bool on = [] {
+        for (const char* name : {"STRATA_T4_TRACE", "STRATA_T4_PLE_TRACE"}) {
+            const char* v = std::getenv(name);
+            if (v != nullptr && v[0] != '\0' && v[0] != '0') return true;
+        }
+        return false;
+    }();
+    return on;
+}
+
+void Qwen4::ple_pf_join(PfBatch& b) {
+    for (auto& t : b.th)
+        if (t.joinable()) t.join();
+    b.th.clear();
+    b.todo.clear();
+}
+
+// SHALE_T4_P3 PLE 预取:把「下一个 call / 加载期已知的那段提示词」要用的 engram 行,趁显卡在忙别的先读进来。
+// 哈希与 ple_hash_noring 的是同一个(同一条 EOS 截断规则),只是上下文词元直接取自整段数组
+// (base[0..] 是这次 read 自己的词元,base[0] 在位置 pos_base),不写 ple_ring_、不碰 ple_idx_:call 真正开始时
+// prepare_ple 会把同样的行号再算一遍。算得对不上也不要紧:ple_dequant_fast 取不到的行照旧当场 pread。
+// 读到的字节与到时再读的相同,type_to_floats 相同:h_ple_emb_ 逐位不变。STRATA_T4_PLE_PREFETCH=0 关。
+void Qwen4::prefetch_ple(const int32_t* base, int at, int n, int64_t pos_base, bool fresh) {
+    static const bool off = [] {
+        const char* v = std::getenv("STRATA_T4_PLE_PREFETCH");
+        return v != nullptr && v[0] == '0';
+    }();
+    if (off || !has_ple_ || !runs(ple_layer_) || !fast_ple_ || ple_fd_ < 0 || base == nullptr || at < 0 || n <= 0) return;
+    const size_t nh = (size_t) ple_n_heads_;
+    std::vector<int64_t> rows;
+    rows.reserve((size_t) n * nh);
+    for (int t = 0; t < n; ++t) {
+        int64_t ctx[8];
+        ctx[0] = (int64_t) base[at + t];
+        bool cut = false;
+        for (int s = 1; s < ple_ngram_; ++s) {
+            const int64_t pp = (int64_t) at + t - s;
+            const int32_t pt = pp < 0 ? -1 : base[pp];
+            cut = cut || pt < 0 || pt == ple_eos_;
+            ctx[s] = cut ? (int64_t) ple_eos_ : (int64_t) pt;
+        }
+        for (int ng = 2; ng <= ple_ngram_; ++ng) {
+            uint64_t mixed = (uint64_t) ctx[0] * ple_mult_[0];
+            for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * ple_mult_[(size_t) j];
+            const int b0 = (ng - 2) * ple_per_gram_;
+            for (int g = 0; g < ple_per_gram_; ++g) {
+                const int h = b0 + g;
+                rows.push_back((int64_t) (mixed % ple_vocab_sizes_[(size_t) h] + ple_offsets_[(size_t) h]));
+            }
+        }
+    }
+    // 一段新提示词的头一批(不是加载期提示的那一批):之前的行都用不上了,线程收掉、缓存清空
+    if (fresh && !ple_pf_hinted_) {
+        for (PfBatch& b : ple_pf_q_) ple_pf_join(b);
+        ple_pf_q_.clear();
+        std::lock_guard<std::mutex> lock(ple_pf_mu_);
+        ple_pf_.clear();
+        ple_pf_scan_ = false;
+    }
+    if (fresh) ple_pf_hinted_ = false;
+    // 这一批管到哪个 call:加载期的提示(at == 0,整段提示词)管到它的最后一个词元所在 call 的起点;单 call 的批只管它自己
+    const int64_t last = (at == 0 && pos_base == 0) ? pos_base + at + n - 1 : pos_base + at;
+    ple_prefetch_rows(std::move(rows), pos_base + at, last);
+}
+
+// 预取一批行(一个 call 的,或加载期提示的整段提示词的)。至多两个 call 的批在飞/待用:ple_dequant_fast 只收「起始位置
+// <= 当前 call」的批的线程。缓存里已有的行不重读,只把「最后一个用到它的 call」往后记。
+void Qwen4::ple_prefetch_rows(std::vector<int64_t> rows, int64_t pos, int64_t last) {
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    {
+        std::lock_guard<std::mutex> lock(ple_pf_mu_);
+        rows.erase(std::remove_if(rows.begin(), rows.end(), [&](int64_t r) {
+            const auto it = ple_pf_.find((uint64_t) r);
+            if (it == ple_pf_.end()) return false;
+            if (it->second.bytes.empty()) return false;   // 上次没读成:重读
+            it->second.last = std::max(it->second.last, last);
+            return true;
+        }),
+                   rows.end());
+        ple_pf_scan_ = true;
+    }
+    if (rows.empty()) return;
+    while (!ple_pf_q_.empty() && ple_pf_q_.front().joined) ple_pf_q_.erase(ple_pf_q_.begin());
+    ple_pf_q_.push_back(PfBatch{});
+    PfBatch* slot = &ple_pf_q_.back();
+    slot->pos = pos;
+    slot->todo = std::move(rows);
+    const size_t total = slot->todo.size();
+    const int nt = std::max(1, std::min(ple_pread_threads_, (int) ((total + 31) / 32)));
+    const size_t row_bytes = ple_row_bytes_;
+    const uint64_t base = ple_file_base_;
+    const int fd = ple_fd_;
+    std::vector<int64_t>& todo = slot->todo;
+    auto worker = [this, &todo, total, nt, row_bytes, base, fd, last](int w) {
+        size_t lo = total * (size_t) w / (size_t) nt, hi = total * (size_t) (w + 1) / (size_t) nt;
+        thread_local std::vector<uint8_t> buf;
+        buf.resize(row_bytes + 64);
+        int64_t did = 0;
+        for (size_t i = lo; i < hi; ++i) {
+            const off_t at = (off_t) (base + (uint64_t) todo[i] * (uint64_t) row_bytes);
+            size_t g = 0;
+            while (g < row_bytes) {
+                const ssize_t r = ::pread(fd, buf.data() + g, row_bytes - g, at + (off_t) g);
+                if (r <= 0) return;   // 读不到就罢了:到时 ple_dequant_fast 照旧自己读、自己报错
+                g += (size_t) r;
+            }
+            {
+                std::lock_guard<std::mutex> lock(ple_pf_mu_);
+                PfRow& row = ple_pf_[(uint64_t) todo[i]];
+                if (row.bytes.empty()) row.bytes.assign(buf.begin(), buf.begin() + (std::ptrdiff_t) row_bytes);
+                row.last = std::max(row.last, last);
+            }
+            ++did;
+        }
+        ple_pf_reads_.fetch_add(did, std::memory_order_relaxed);
+    };
+    for (int w = 0; w < nt; ++w) slot->th.emplace_back(worker, w);
 }
 
 void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal) {
     if (!has_ple_ || !runs(ple_layer_) || n <= 0) return;
-    // SHALE_T4_P1: 分段计时,实证缺页停顿的位置(STRATA_T4_TRACE=1 打印)
-    static const bool ple_trace = [] {
-        const char* v = std::getenv("STRATA_T4_TRACE");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-    }();
+    // SHALE_T4_P1: 分段计时,实证缺页停顿的位置(STRATA_T4_TRACE=1 打印;SHALE_T4_P3: STRATA_T4_PLE_TRACE=1 只打这些行)
+    static const bool ple_trace = ple_trace_on();
     // SHALE_T4_P1: h_ple_emb_ 的 64 位 FNV 位级校验和(FAST=0/1 对比用,0 ULP 验收);static 使其可被后台 lambda 直用
     static auto ple_hash_bits = [](const float* p, size_t cnt) {
         uint64_t h = 1469598103934665603ull;
@@ -2208,7 +2390,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         ple_bg_fn_ = [this, tokens, n, pos0, bound0, dst, bytes, bg_t0] {
             ple_hash_noring(tokens, n, pos0, bound0);
             const Clock::time_point hash_done = Clock::now();
-            ple_dequant_fast(dst, n);
+            ple_dequant_fast(dst, n, pos0);
             const Clock::time_point dq_done = Clock::now();
             ck(cudaMemcpyAsync(ple_emb_, dst, bytes, cudaMemcpyHostToDevice, cs(ple_stream_)), "ple h2d");
             ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(ple_stream_)), "ev_ple");
@@ -2219,11 +2401,12 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
                 const double total_ms = ms_since(bg_t0);
                 ple_trace_ms_ += total_ms;
                 std::fprintf(stderr,
-                             "ple_trace rows=%d mode=bg emb=%016llx sync=0 hash=%.3f dequant=%.3f enq=%.3f total=%.3f\n",
+                             "ple_trace rows=%d mode=bg emb=%016llx sync=0 hash=%.3f dequant=%.3f enq=%.3f total=%.3f pf_read=%lld pf_hit=%lld pf_miss=%lld pf_join=%.3f pf_take=%.3f\n",
                              n, (unsigned long long) ple_hash_bits(dst, (size_t) n * (size_t) ple_dim_),
                              std::chrono::duration<double, std::milli>(hash_done - bg_t0).count(),
                              std::chrono::duration<double, std::milli>(dq_done - hash_done).count(), ms_since(dq_done),
-                             total_ms);
+                             total_ms, (long long) ple_pf_reads_.load(), (long long) ple_pf_hits_.load(),
+                             (long long) ple_pf_miss_.load(), ple_pf_join_ms_, ple_pf_take_ms_);
             }
         };
         ple_aside_.start(ple_bg_fn_);
@@ -2263,7 +2446,24 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         }
     };
     const Clock::time_point ple_t2 = Clock::now();
-    if (fast_ple_ && n >= 4 && workers_) ple_dequant_fast(emb_dst, n);
+    // SHALE_T4_P3: 几个词元的小 call(解码步)原来一行一行走 mmap 缺页:页不在缓存时每行 ~0.25 ms、一个词元 16 行 ~4 ms。
+    // 先用 mincore 问一句(只问不读),缺的行多(>=3)就改走 pread 线程并行读(与 mmap 路径读到的字节相同);
+    // 都在页缓存里时还是走 mmap(线程开销反而大)。
+    bool parallel = fast_ple_ && n >= 4 && workers_;
+    if (!parallel && fast_ple_ && workers_ && ple_table_) {
+        int miss = 0;
+        const size_t nh = (size_t) ple_n_heads_;
+        for (size_t i = 0; i < (size_t) n * nh && miss < 3; ++i) {
+            const uintptr_t p = (uintptr_t) (ple_table_ + (size_t) ple_idx_[i] * ple_row_bytes_);
+            const uintptr_t a = p & ~uintptr_t(4095);
+            const size_t pages = ((p + ple_row_bytes_ - 1) & ~uintptr_t(4095)) > a ? 2 : 1;
+            unsigned char vec[2] = {0, 0};
+            if (::mincore((void*) a, pages * 4096, vec) != 0) break;
+            if (!(vec[0] & 1) || (pages == 2 && !(vec[1] & 1))) ++miss;
+        }
+        parallel = miss >= 3;
+    }
+    if (parallel) ple_dequant_fast(emb_dst, n, pos_);
     else if (n >= 4 && workers_) workers_->run(n, dequant_tok);
     else for (int t = 0; t < n; ++t) dequant_tok(t);
     const Clock::time_point ple_t3 = Clock::now();
@@ -2274,9 +2474,9 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         const double total_ms = ms_since(ple_t0);
         ple_trace_ms_ += total_ms;
         std::fprintf(stderr,
-                     "ple_trace rows=%d mode=fg emb=%016llx sync=%.3f hash=%.3f dequant=%.3f enq+rest=%.3f total=%.3f\n",
+                     "ple_trace rows=%d mode=fg emb=%016llx sync=%.3f hash=%.3f dequant=%.3f enq+rest=%.3f total=%.3f%s\n",
                      n, (unsigned long long) ple_hash_bits(emb_dst, (size_t) n * (size_t) ple_dim_), ple_sync_ms,
-                     hash_ms, dq_ms, total_ms - ple_sync_ms - hash_ms - dq_ms, total_ms);
+                     hash_ms, dq_ms, total_ms - ple_sync_ms - hash_ms - dq_ms, total_ms, parallel ? " par" : "");
     }
 
     if (direct_dst) {
